@@ -134,6 +134,31 @@
                 </StackPanel>
             </Grid>
 
+            <!-- Всплывашка зарядки: значок, «Заряжается» / «От батареи», процент -->
+            <Grid x:Name="ChargingPanel" Width="260" Height="44"
+                  HorizontalAlignment="Center" VerticalAlignment="Top"
+                  Opacity="0" IsHitTestVisible="False">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+
+                <!-- Молния при зарядке или значок батареи без неё -->
+                <TextBlock x:Name="ChargingIcon" Text="&#xE945;" FontFamily="Segoe MDL2 Assets"
+                           Foreground="#34C759" FontSize="16" Margin="20,0,0,0"
+                           VerticalAlignment="Center"/>
+
+                <TextBlock x:Name="ChargingTitle" Grid.Column="1" Text="Заряжается"
+                           Foreground="White" FontSize="13" FontWeight="SemiBold"
+                           Margin="12,0,8,0" VerticalAlignment="Center"
+                           TextTrimming="CharacterEllipsis"/>
+
+                <TextBlock x:Name="ChargingPercent" Grid.Column="2" Text="0%"
+                           Foreground="#34C759" FontSize="13" FontWeight="SemiBold"
+                           Margin="0,0,20,0" VerticalAlignment="Center"/>
+            </Grid>
+
             <!-- Раскрытый вид: страницы и точки-индикаторы -->
             <Grid x:Name="ExpandedPanel" Width="380"
                   HorizontalAlignment="Center" VerticalAlignment="Top"

@@ -76,6 +76,7 @@ public partial class MainWindow : Window
     // Часы и заряд в спокойном виде. Тик раз в секунду дешёвый: текст меняется, только когда нужно
     private readonly DispatcherTimer _clockTimer = new() { Interval = TimeSpan.FromSeconds(1) };
     private int _batteryTick;   // заряд читаем не каждую секунду, а раз в 10 тиков
+    private bool? _lastPluggedIn; // было ли подключено к сети при прошлой проверке (null = ещё не проверяли)
 
     // Цвета заполнения батареи
     private static readonly Brush ChargingBrush = new SolidColorBrush(Color.FromRgb(0x34, 0xC7, 0x59)); // зелёный
@@ -339,12 +340,23 @@ public partial class MainWindow : Window
         // Внутренняя ширина мини-батареи = 17 пикселей (22 минус рамка и отступы)
         CompactBatteryFill.Width = Math.Max(1.5, 17 * info.Percent / 100.0);
         CompactBatteryFill.Background = GetBatteryBrush(info);
+
+        // Зарядку подключили или отключили — показываем всплывашку
+        // (при первом чтении после запуска только запоминаем состояние)
+        if (_lastPluggedIn is bool was && was != info.IsPluggedIn)
+            ShowChargingToast(info);
+        _lastPluggedIn = info.IsPluggedIn;
     }
 
-    private void OnPowerModeChanged(object sender, Microsoft.Win32.PowerModeChangedEventArgs e)
+    private async void OnPowerModeChanged(object sender, Microsoft.Win32.PowerModeChangedEventArgs e)
     {
-        if (e.Mode == Microsoft.Win32.PowerModes.StatusChange)
-            Dispatcher.InvokeAsync(() => RefreshCompactIdle(forceBattery: true));
+        if (e.Mode != Microsoft.Win32.PowerModes.StatusChange) return;
+
+        await Dispatcher.InvokeAsync(() => RefreshCompactIdle(forceBattery: true));
+
+        // Windows иногда обновляет состояние питания чуть позже события — проверяем ещё раз
+        await Task.Delay(1000);
+        await Dispatcher.InvokeAsync(() => RefreshCompactIdle(forceBattery: true));
     }
 
     // Цвет заряда: зелёный при зарядке, красный при низком заряде, иначе белый
@@ -1040,6 +1052,33 @@ public partial class MainWindow : Window
     }
 
     // Всплывашка Wi-Fi: name = название сети, null = Wi-Fi отключён
+    // Всплывашка зарядки: подключили — «Заряжается» (зелёная), отключили — «От батареи»
+    private void ShowChargingToast(BatteryInfo info)
+    {
+        if (_isHovered) return;
+
+        if (info.IsPluggedIn)
+        {
+            ChargingIcon.Text = ""; // молния
+            ChargingIcon.Foreground = ChargingBrush;
+            ChargingTitle.Text = info.Percent >= 100 && !info.IsCharging ? "Подключено к сети" : "Заряжается";
+            ChargingPercent.Foreground = ChargingBrush;
+        }
+        else
+        {
+            // Значок батареи с уровнем заряда: E850 (пустая) … E859, E83F (полная)
+            ChargingIcon.Text = info.Percent >= 100
+                ? ""
+                : ((char)(0xE850 + Math.Clamp(info.Percent / 10, 0, 9))).ToString();
+            ChargingIcon.Foreground = Brushes.White;
+            ChargingTitle.Text = "От батареи";
+            ChargingPercent.Foreground = info.Percent <= 15 ? LowBrush : Brushes.White;
+        }
+
+        ChargingPercent.Text = $"{info.Percent}%";
+        ShowToastPanel(ChargingPanel, 260);
+    }
+
     private void ShowWifiToast(string? name)
     {
         if (_isHovered) return;

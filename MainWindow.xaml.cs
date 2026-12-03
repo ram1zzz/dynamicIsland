@@ -42,7 +42,7 @@ public partial class MainWindow : Window
     private bool _toastVisible;   // сейчас показана какая-нибудь всплывашка
     private bool _chatBusy;       // ждём ответ от Claude
     private int _chatRequestId;   // номер текущего вопроса: устаревшие ответы не должны затирать новый чат
-    private ContextMenu? _modelMenu; // меню выбора модели
+    private Popup? _modelMenu; // меню выбора модели
     private FrameworkElement? _activeToast; // какая именно (громкость/яркость или Wi-Fi)
 
     // Страницы раскрытого островка
@@ -660,40 +660,63 @@ public partial class MainWindow : Window
 
     // ---------- Выбор модели ----------
 
-    private void UpdateModelButton() => ModelButton.Content = ChatService.FindModel(_chat.ModelId).Title;
+    // Кнопка: маленький значок модели + название
+    private void UpdateModelButton()
+    {
+        var model = ChatService.FindModel(_chat.ModelId);
 
+        var content = new StackPanel { Orientation = Orientation.Horizontal };
+        var glyph = ModelIcons.CreateGlyph(model.Id, 11);
+        glyph.Margin = new Thickness(0, 0, 5, 0);
+        glyph.VerticalAlignment = VerticalAlignment.Center;
+        content.Children.Add(glyph);
+        content.Children.Add(new TextBlock
+        {
+            Text = model.Title,
+            Foreground = Brushes.White, // иначе цвет наследуется от кнопки (чёрный по умолчанию)
+            FontSize = 11,
+            VerticalAlignment = VerticalAlignment.Center
+        });
+
+        ModelButton.Content = content;
+    }
+
+    private const double ModelMenuWidth = 220;
+
+    // Тёмное меню со скруглёнными углами: значок, название, подпись, галочка у выбранной
     private void ModelButton_Click(object sender, RoutedEventArgs e)
     {
-        _modelMenu = new ContextMenu
+        var list = new StackPanel();
+
+        foreach (var model in ChatService.Models)
+            list.Children.Add(BuildModelMenuItem(model));
+
+        _modelMenu = new Popup
         {
             PlacementTarget = ModelButton,
             Placement = PlacementMode.Bottom,
-            Background = new SolidColorBrush(Color.FromRgb(0x1C, 0x1C, 0x1E)),
-            Foreground = Brushes.White,
-            BorderBrush = new SolidColorBrush(Color.FromArgb(0x33, 0xFF, 0xFF, 0xFF)),
-            HasDropShadow = true
+            // Правый край меню — под правым краем кнопки
+            HorizontalOffset = ModelButton.ActualWidth - ModelMenuWidth,
+            VerticalOffset = 6,
+            AllowsTransparency = true, // иначе углы не будут прозрачными
+            StaysOpen = false,         // щелчок мимо меню закрывает его
+            PopupAnimation = PopupAnimation.Fade,
+            Child = new Border
+            {
+                Width = ModelMenuWidth,
+                Background = new SolidColorBrush(Color.FromRgb(0x1C, 0x1C, 0x1E)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(0x22, 0xFF, 0xFF, 0xFF)),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(14),
+                Padding = new Thickness(5),
+                Margin = new Thickness(0, 0, 8, 8), // место для тени
+                Effect = new System.Windows.Media.Effects.DropShadowEffect
+                {
+                    BlurRadius = 16, ShadowDepth = 3, Opacity = 0.5, Color = Colors.Black
+                },
+                Child = list
+            }
         };
-
-        foreach (var model in ChatService.Models)
-        {
-            var header = new StackPanel { Orientation = Orientation.Horizontal };
-            header.Children.Add(new TextBlock { Text = model.Title, Foreground = Brushes.White });
-            header.Children.Add(new TextBlock
-            {
-                Text = "  " + model.Hint,
-                Foreground = new SolidColorBrush(Color.FromArgb(0x88, 0xFF, 0xFF, 0xFF))
-            });
-
-            var item = new MenuItem
-            {
-                Header = header,
-                IsCheckable = true,
-                IsChecked = model.Id == _chat.ModelId,
-                Foreground = Brushes.White
-            };
-            item.Click += (_, _) => SelectModel(model.Id);
-            _modelMenu.Items.Add(item);
-        }
 
         // Меню закрылось, а мышь уже не на островке — сворачиваем
         _modelMenu.Closed += (_, _) =>
@@ -702,6 +725,67 @@ public partial class MainWindow : Window
         };
 
         _modelMenu.IsOpen = true;
+    }
+
+    private FrameworkElement BuildModelMenuItem(ChatModel model)
+    {
+        bool selected = model.Id == _chat.ModelId;
+        var hoverBrush = new SolidColorBrush(Color.FromArgb(0x1F, 0xFF, 0xFF, 0xFF));
+        var selectedBrush = new SolidColorBrush(Color.FromArgb(0x12, 0xFF, 0xFF, 0xFF));
+
+        var row = new Grid();
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        row.Children.Add(ModelIcons.Create(model.Id, 30));
+
+        var texts = new StackPanel { Margin = new Thickness(10, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center };
+        texts.Children.Add(new TextBlock
+        {
+            Text = model.Title, Foreground = Brushes.White, FontSize = 12, FontWeight = FontWeights.SemiBold
+        });
+        texts.Children.Add(new TextBlock
+        {
+            Text = model.Hint,
+            Foreground = new SolidColorBrush(Color.FromArgb(0x88, 0xFF, 0xFF, 0xFF)),
+            FontSize = 10.5
+        });
+        Grid.SetColumn(texts, 1);
+        row.Children.Add(texts);
+
+        if (selected)
+        {
+            var check = new TextBlock
+            {
+                Text = "", // галочка
+                FontFamily = new FontFamily("Segoe MDL2 Assets"),
+                FontSize = 12,
+                Foreground = Brushes.White,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 4, 0)
+            };
+            Grid.SetColumn(check, 2);
+            row.Children.Add(check);
+        }
+
+        var item = new Border
+        {
+            Child = row,
+            Padding = new Thickness(7),
+            CornerRadius = new CornerRadius(10),
+            Background = selected ? selectedBrush : Brushes.Transparent,
+            Cursor = Cursors.Hand
+        };
+        item.MouseEnter += (_, _) => item.Background = hoverBrush;
+        item.MouseLeave += (_, _) => item.Background = selected ? selectedBrush : Brushes.Transparent;
+        item.MouseLeftButtonUp += (_, _) =>
+        {
+            SelectModel(model.Id);
+            if (_modelMenu != null) _modelMenu.IsOpen = false;
+        };
+
+        return item;
     }
 
     private void SelectModel(string modelId)

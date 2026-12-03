@@ -23,8 +23,9 @@ public class BrightnessService : IDisposable
         }
         catch (Exception ex)
         {
-            // Временная диагностика: показываем, почему не получилось подписаться
-            System.Windows.MessageBox.Show("Яркость: " + ex.Message);
+            // На ПК и внешних мониторах Windows часто не сообщает о яркости:
+            // это нормально, просто не будет всплывашки яркости
+            System.Diagnostics.Debug.WriteLine("Яркость недоступна: " + ex.Message);
 
             _watcher?.Dispose();
             _watcher = null;

@@ -19,6 +19,9 @@ public partial class MainWindow : Window
     private Forms.NotifyIcon? _tray;
     private Forms.ToolStripMenuItem? _osdMenuItem; // флажок «Скрывать системный индикатор»
 
+    private readonly AppSettings _settings = SettingsService.Load();
+    private bool _cleanedUp; // ресурсы уже освобождены (защита от повторного выхода)
+
     private readonly MediaService _media = new();
     private readonly AudioService _audio = new();
     private readonly BrightnessService _brightness = new();
@@ -326,8 +329,8 @@ public partial class MainWindow : Window
 
         if (!_chat.HasKey)
         {
-            ChatAnswer.Text = "Не найден API-ключ. Задайте переменную ANTHROPIC_API_KEY " +
-                              "и полностью перезапустите VS Code.";
+            ChatAnswer.Text = "Не найден API-ключ. Задайте переменную окружения " +
+                              "ANTHROPIC_API_KEY и перезапустите программу.";
             return;
         }
 
@@ -498,8 +501,11 @@ public partial class MainWindow : Window
 
         if (!_keys.Enable() && _osdMenuItem != null)
         {
-            // Клавиши заняла другая программа: снимаем флажок, чтобы он не врал
+            // Клавиши заняла другая программа: снимаем флажок, чтобы он не врал.
+            // В настройки это не записываем: в следующий раз клавиши могут оказаться свободны
+            _osdMenuItem.CheckedChanged -= OsdMenuItem_CheckedChanged;
             _osdMenuItem.Checked = false;
+            _osdMenuItem.CheckedChanged += OsdMenuItem_CheckedChanged;
         }
     }
 
@@ -633,10 +639,10 @@ public partial class MainWindow : Window
     {
         _osdMenuItem = new Forms.ToolStripMenuItem("Скрывать системный индикатор громкости")
         {
-            Checked = true,
+            Checked = _settings.HideSystemVolumeOsd,
             CheckOnClick = true
         };
-        _osdMenuItem.CheckedChanged += (_, _) => UpdateVolumeKeys();
+        _osdMenuItem.CheckedChanged += OsdMenuItem_CheckedChanged;
 
         var menu = new Forms.ContextMenuStrip();
         menu.Items.Add("Показать / скрыть", null, (_, _) => ToggleVisible());
@@ -657,6 +663,14 @@ public partial class MainWindow : Window
         };
     }
 
+    // Пользователь щёлкнул флажок в трее: запоминаем выбор и применяем
+    private void OsdMenuItem_CheckedChanged(object? sender, EventArgs e)
+    {
+        _settings.HideSystemVolumeOsd = _osdMenuItem!.Checked;
+        SettingsService.Save(_settings);
+        UpdateVolumeKeys();
+    }
+
     private void ToggleVisible()
     {
         Visibility = Visibility == Visibility.Visible
@@ -667,8 +681,23 @@ public partial class MainWindow : Window
         UpdateVolumeKeys();
     }
 
-    private void ExitApp()
+    // «Выход» в трее просто закрывает окно, а уборка происходит в OnClosed —
+    // так она сработает при любом способе закрытия (включая Alt+F4)
+    private void ExitApp() => Close();
+
+    protected override void OnClosed(EventArgs e)
     {
+        CleanUp();
+        base.OnClosed(e);
+    }
+
+    private void CleanUp()
+    {
+        if (_cleanedUp) return;
+        _cleanedUp = true;
+
+        _timer.Stop();
+        _toastTimer.Stop();
         _keys.Dispose(); // первым делом возвращаем системный индикатор
 
         if (_tray != null)
@@ -681,6 +710,6 @@ public partial class MainWindow : Window
         _wifi.Dispose();
         _brightness.Dispose();
         _audio.Dispose();
-        System.Windows.Application.Current.Shutdown();
+        // Приложение завершится само: окно было последним
     }
 }

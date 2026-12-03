@@ -1,0 +1,22 @@
+# Результаты сборки
+bin/
+obj/
+publish/
+
+# Visual Studio / Rider / VS Code
+.vs/
+.idea/
+.vscode/
+*.user
+*.suo
+*.rsuser
+
+# Секреты и локальные настройки
+.env
+*.env
+.claude/settings.local.json
+
+# Мусор ОС
+Thumbs.db
+Desktop.ini
+.DS_Store

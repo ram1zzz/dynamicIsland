@@ -1,0 +1,686 @@
+﻿using System;
+using System.Collections.Generic;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Media.Imaging;
+using System.Windows.Shapes;
+using System.Windows.Threading;
+using Forms = System.Windows.Forms;
+
+namespace DynamicIsland;
+
+public partial class MainWindow : Window
+{
+    private Forms.NotifyIcon? _tray;
+    private Forms.ToolStripMenuItem? _osdMenuItem; // флажок «Скрывать системный индикатор»
+
+    private readonly MediaService _media = new();
+    private readonly AudioService _audio = new();
+    private readonly BrightnessService _brightness = new();
+    private readonly WifiService _wifi = new();
+    private readonly ChatService _chat = new();
+    private readonly VolumeKeyInterceptor _keys = new();
+
+    private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(1) };
+    private readonly DispatcherTimer _toastTimer = new() { Interval = TimeSpan.FromMilliseconds(1800) };
+
+    private bool _mediaReady;
+    private bool _isHovered;      // островок сейчас раскрыт (курсор на нём или идёт ввод в чате)
+    private bool _toastVisible;   // сейчас показана какая-нибудь всплывашка
+    private bool _chatBusy;       // ждём ответ от Claude
+    private FrameworkElement? _activeToast; // какая именно (громкость/яркость или Wi-Fi)
+
+    // Страницы раскрытого островка
+    private readonly List<FrameworkElement> _pages = new();
+    private int _pageIndex;       // номер текущей страницы: 0 = Spotify, 1 = Батарея, 2 = Чат
+    private long _lastWheelTick;  // когда в последний раз крутили колёсико
+
+    private string _lastTrackKey = "";
+    private int _coverTries;
+    private Brush? _emptyCoverBrush;
+
+    // Цвета заполнения батареи
+    private static readonly Brush ChargingBrush = new SolidColorBrush(Color.FromRgb(0x34, 0xC7, 0x59)); // зелёный
+    private static readonly Brush LowBrush = new SolidColorBrush(Color.FromRgb(0xFF, 0x45, 0x3A));      // красный
+
+    public MainWindow()
+    {
+        InitializeComponent();
+        _emptyCoverBrush = CoverBorder.Background;
+        Loaded += OnLoaded;
+
+        // Список страниц: порядок = порядок переключения
+        _pages.Add(SpotifyPage);
+        _pages.Add(BatteryPage);
+        _pages.Add(ChatPage);
+        BuildDots();
+
+        // Раз в секунду обновляем только ту страницу, которая сейчас на экране
+        // (таймер работает лишь пока островок раскрыт)
+        _timer.Tick += async (_, _) =>
+        {
+            if (_pageIndex == 0)
+            {
+                await RefreshMediaAsync();
+
+                // Если Spotify ещё не нашёлся (пока ничего не играло), ищем снова
+                if (!_audio.HasSession) RefreshSpotifyVolume();
+            }
+            else if (_pageIndex == 1)
+            {
+                RefreshBattery();
+            }
+        };
+
+        // Время показа всплывашки вышло: сворачиваем
+        _toastTimer.Tick += (_, _) =>
+        {
+            _toastTimer.Stop();
+            HideToast();
+        };
+
+        // События приходят из других потоков, поэтому передаём работу в поток интерфейса
+        _audio.MasterVolumeChanged += (volume, muted) =>
+            Dispatcher.InvokeAsync(() => ShowVolumeToast(volume, muted));
+
+        _brightness.BrightnessChanged += percent =>
+            Dispatcher.InvokeAsync(() => ShowBrightnessToast(percent));
+
+        _wifi.WifiChanged += name =>
+            Dispatcher.InvokeAsync(() => ShowWifiToast(name));
+
+        CreateTrayIcon();
+    }
+
+    private async void OnLoaded(object sender, RoutedEventArgs e)
+    {
+        Left = (SystemParameters.PrimaryScreenWidth - Width) / 2;
+        Top = 8;
+
+        // Следим за общей громкостью, яркостью и сетью
+        _audio.StartMasterWatch();
+        MasterBar.Value = _audio.GetMasterVolume();
+        _brightness.Start();
+        _wifi.Start();
+
+        // Перехват клавиш громкости: шаг 2%, как в Windows
+        _keys.Attach(new WindowInteropHelper(this).Handle);
+        _keys.VolumeStep += step => _audio.ChangeMasterVolume(step * 0.02f);
+        _keys.MuteToggle += () => _audio.ToggleMasterMute();
+        UpdateVolumeKeys();
+
+        try
+        {
+            await _media.InitAsync();
+            _mediaReady = true;
+        }
+        catch
+        {
+            // Если Windows не дала доступ к медиа, островок просто покажет «Ничего не играет»
+        }
+    }
+
+    // ---------- Анимации ----------
+
+    private void AnimateSize(double width, double height)
+    {
+        var ease = new QuadraticEase { EasingMode = EasingMode.EaseOut };
+        var time = TimeSpan.FromMilliseconds(250);
+
+        Island.BeginAnimation(WidthProperty,
+            new DoubleAnimation(width, time) { EasingFunction = ease });
+        Island.BeginAnimation(HeightProperty,
+            new DoubleAnimation(height, time) { EasingFunction = ease });
+    }
+
+    private static void FadeTo(UIElement element, double opacity)
+    {
+        element.BeginAnimation(OpacityProperty,
+            new DoubleAnimation(opacity, TimeSpan.FromMilliseconds(200)));
+    }
+
+    private async void Island_MouseEnter(object sender, MouseEventArgs e)
+    {
+        _isHovered = true;
+
+        // Если шла всплывашка, убираем её: раскрытый вид важнее
+        _toastTimer.Stop();
+        _toastVisible = false;
+        if (_activeToast != null) FadeTo(_activeToast, 0);
+        _activeToast = null;
+
+        AnimateSize(380, 120);
+        FadeTo(CompactText, 0);
+        FadeTo(ExpandedPanel, 1);
+        ExpandedPanel.IsHitTestVisible = true;
+
+        // При раскрытии один раз обновляем всё сразу
+        RefreshSpotifyVolume();
+        RefreshBattery();
+        await RefreshMediaAsync();
+
+        if (_isHovered) _timer.Start(); // курсор мог уйти, пока мы ждали
+    }
+
+    private void Island_MouseLeave(object sender, MouseEventArgs e)
+    {
+        // Пока вы печатаете в чате, островок не сворачиваем
+        if (ChatInput.IsKeyboardFocused) return;
+
+        Collapse();
+    }
+
+    // Свернуть островок
+    private void Collapse()
+    {
+        _isHovered = false;
+        _timer.Stop(); // свёрнуты: незачем тратить ресурсы на обновление
+        ExpandedPanel.IsHitTestVisible = false;
+
+        AnimateSize(140, 36);
+        FadeTo(CompactText, 1);
+        FadeTo(ExpandedPanel, 0);
+    }
+
+    // ---------- Страницы ----------
+
+    // Колёсико мыши: вниз = следующая страница, вверх = предыдущая
+    private void Island_MouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (!_isHovered) return;
+
+        // Тачпад присылает много событий подряд: пропускаем лишние, чтобы страницы не «пролистывались»
+        long now = Environment.TickCount64;
+        if (now - _lastWheelTick < 350) return;
+        _lastWheelTick = now;
+
+        ShowPage(_pageIndex + (e.Delta < 0 ? 1 : -1));
+        e.Handled = true;
+    }
+
+    // Колёсико над ответом чата: если текст длинный, прокручиваем его,
+    // а если прокручивать нечего, передаём колёсико островку для смены страницы
+    private void ChatScroll_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (ChatScroll.ScrollableHeight > 0) return;
+
+        e.Handled = true;
+        Island_MouseWheel(sender, e);
+    }
+
+    private void ShowPage(int newIndex)
+    {
+        if (newIndex == _pageIndex || newIndex < 0 || newIndex >= _pages.Count) return;
+
+        int direction = newIndex > _pageIndex ? 1 : -1; // 1 = вниз по списку, -1 = вверх
+        var oldPage = _pages[_pageIndex];
+        var newPage = _pages[newIndex];
+
+        // Уходим со страницы чата: убираем курсор из поля ввода
+        if (oldPage == ChatPage) Keyboard.ClearFocus();
+
+        // Нажимать можно только на видимую страницу
+        oldPage.IsHitTestVisible = false;
+        newPage.IsHitTestVisible = true;
+
+        // Старая страница уезжает вверх (или вниз) и исчезает,
+        // новая приезжает с противоположной стороны
+        Slide(oldPage, 0, -direction * 30, 0);
+        Slide(newPage, direction * 30, 0, 1);
+
+        _pageIndex = newIndex;
+        UpdateDots();
+
+        // Сразу обновляем данные новой страницы
+        if (newIndex == 0)
+        {
+            RefreshSpotifyVolume();
+            _ = RefreshMediaAsync();
+        }
+        else if (newIndex == 1)
+        {
+            RefreshBattery();
+        }
+    }
+
+    // Сдвиг по вертикали + изменение прозрачности
+    private static void Slide(FrameworkElement page, double fromY, double toY, double toOpacity)
+    {
+        var time = TimeSpan.FromMilliseconds(220);
+        var ease = new QuadraticEase { EasingMode = EasingMode.EaseOut };
+
+        if (page.RenderTransform is TranslateTransform shift)
+        {
+            shift.BeginAnimation(TranslateTransform.YProperty,
+                new DoubleAnimation(fromY, toY, time) { EasingFunction = ease });
+        }
+
+        page.BeginAnimation(OpacityProperty, new DoubleAnimation(toOpacity, time));
+    }
+
+    // Создаём по точке на каждую страницу; клик по точке открывает страницу
+    private void BuildDots()
+    {
+        Dots.Children.Clear();
+
+        for (int i = 0; i < _pages.Count; i++)
+        {
+            int index = i;
+            var dot = new Ellipse
+            {
+                Width = 6,
+                Height = 6,
+                Margin = new Thickness(0, 4, 0, 4),
+                Fill = Brushes.White,
+                Cursor = Cursors.Hand
+            };
+            dot.MouseLeftButtonDown += (_, _) => ShowPage(index);
+            Dots.Children.Add(dot);
+        }
+
+        UpdateDots();
+    }
+
+    // Текущая точка яркая, остальные бледные
+    private void UpdateDots()
+    {
+        for (int i = 0; i < Dots.Children.Count; i++)
+            Dots.Children[i].Opacity = i == _pageIndex ? 1 : 0.3;
+    }
+
+    // ---------- Чат с Claude ----------
+
+    private async void ChatSend_Click(object sender, RoutedEventArgs e) => await SendChatAsync();
+
+    private async void ChatInput_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter)
+        {
+            e.Handled = true;
+            await SendChatAsync();
+        }
+        else if (e.Key == Key.Escape)
+        {
+            e.Handled = true;
+            Keyboard.ClearFocus(); // курсор уходит из поля, сработает сворачивание
+        }
+    }
+
+    // Курсор ушёл из поля ввода: если мышь не на островке, сворачиваем его
+    private void ChatInput_LostKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
+    {
+        if (!Island.IsMouseOver) Collapse();
+    }
+
+    private async Task SendChatAsync()
+    {
+        if (_chatBusy) return; // предыдущий вопрос ещё обрабатывается
+
+        string text = ChatInput.Text.Trim();
+        if (text.Length == 0) return;
+
+        if (!_chat.HasKey)
+        {
+            ChatAnswer.Text = "Не найден API-ключ. Задайте переменную ANTHROPIC_API_KEY " +
+                              "и полностью перезапустите VS Code.";
+            return;
+        }
+
+        _chatBusy = true;
+        ChatInput.Clear();
+        ChatAnswer.Text = "Думаю…";
+        ChatScroll.ScrollToTop();
+
+        try
+        {
+            var (ok, reply) = await _chat.AskAsync(text);
+            ChatAnswer.Text = reply;
+            ChatScroll.ScrollToTop();
+        }
+        finally
+        {
+            _chatBusy = false;
+        }
+    }
+
+    // ---------- Батарея ----------
+
+    private void RefreshBattery()
+    {
+        var info = BatteryService.Read();
+
+        BatteryPercentText.Text = info.HasBattery ? $"{info.Percent}%" : "—";
+
+        string status;
+        if (!info.HasBattery)
+            status = "Батареи нет";
+        else if (info.IsCharging)
+            status = "Заряжается";
+        else if (info.IsPluggedIn)
+            status = "Подключено к сети";
+        else if (info.Remaining is TimeSpan left)
+            status = $"Осталось {(int)left.TotalHours} ч {left.Minutes} мин";
+        else
+            status = "Работает от батареи";
+        BatteryStatusText.Text = status;
+
+        // Внутренняя ширина рисунка батареи = 44 пикселя (52 минус рамка и отступы)
+        double fillWidth = info.HasBattery ? 44 * info.Percent / 100.0 : 44;
+        BatteryFill.BeginAnimation(WidthProperty,
+            new DoubleAnimation(fillWidth, TimeSpan.FromMilliseconds(300)));
+
+        // Цвет: зелёный при зарядке, красный при низком заряде, иначе белый
+        if (info.IsCharging)
+            BatteryFill.Background = ChargingBrush;
+        else if (info.HasBattery && info.Percent <= 15 && !info.IsPluggedIn)
+            BatteryFill.Background = LowBrush;
+        else
+            BatteryFill.Background = Brushes.White;
+    }
+
+    // ---------- Всплывашки (громкость, яркость, Wi-Fi) ----------
+
+    private void ShowVolumeToast(float volume, bool muted)
+    {
+        double shown = muted ? 0 : volume;
+
+        // Значок зависит от уровня громкости
+        string icon = muted ? "\uE74F" : volume switch
+        {
+            <= 0f => "\uE992",
+            < 0.34f => "\uE993",
+            < 0.67f => "\uE994",
+            _ => "\uE995"
+        };
+
+        ShowToast(icon, shown, (int)Math.Round(shown * 100));
+    }
+
+    private void ShowBrightnessToast(int percent)
+    {
+        percent = Math.Clamp(percent, 0, 100);
+        ShowToast("\uE706", percent / 100.0, percent); // E706 = значок солнца
+    }
+
+    // Общая всплывашка со значком, полосой и числом (громкость и яркость)
+    // У панели остались имена VolumePanel / MasterBar, хотя она показывает и яркость
+    private void ShowToast(string icon, double value, int percent)
+    {
+        if (_isHovered) return; // раскрытый островок не перебиваем
+
+        VolumeIcon.Text = icon;
+        VolumePercent.Text = percent.ToString();
+
+        // Полоса плавно «доезжает» до нового значения
+        MasterBar.BeginAnimation(RangeBase.ValueProperty,
+            new DoubleAnimation(value, TimeSpan.FromMilliseconds(150)));
+
+        ShowToastPanel(VolumePanel, 220);
+    }
+
+    // Всплывашка Wi-Fi: name = название сети, null = Wi-Fi отключён
+    private void ShowWifiToast(string? name)
+    {
+        if (_isHovered) return;
+
+        if (name != null)
+        {
+            WifiIcon.Opacity = 1;
+            WifiTitle.Text = "Подключено к Wi-Fi";
+            WifiName.Text = name;
+        }
+        else
+        {
+            WifiIcon.Opacity = 0.4;
+            WifiTitle.Text = "Wi-Fi";
+            WifiName.Text = "Нет подключения";
+        }
+
+        ShowToastPanel(WifiPanel, 300);
+    }
+
+    // Показать нужную панель-всплывашку и подогнать размер островка под неё
+    private void ShowToastPanel(FrameworkElement panel, double width)
+    {
+        // Другая всплывашка уже на экране? Плавно подменяем одну на другую
+        if (_activeToast != panel)
+        {
+            if (_activeToast != null) FadeTo(_activeToast, 0);
+            _activeToast = panel;
+            FadeTo(panel, 1);
+        }
+
+        if (!_toastVisible)
+        {
+            _toastVisible = true;
+            FadeTo(CompactText, 0);
+        }
+
+        AnimateSize(width, 44);
+
+        // Каждое новое событие заново запускает отсчёт перед сворачиванием
+        _toastTimer.Stop();
+        _toastTimer.Start();
+    }
+
+    private void HideToast()
+    {
+        if (!_toastVisible) return;
+        _toastVisible = false;
+
+        if (_isHovered) return; // если островок раскрыт, им управляет наведение
+
+        if (_activeToast != null) FadeTo(_activeToast, 0);
+        _activeToast = null;
+
+        AnimateSize(140, 36);
+        FadeTo(CompactText, 1);
+    }
+
+    // ---------- Перехват клавиш громкости ----------
+
+    // Решает, нужно ли сейчас прятать системный индикатор:
+    // да, если флажок в трее включён И островок виден
+    private void UpdateVolumeKeys()
+    {
+        bool wanted = (_osdMenuItem?.Checked ?? true) && Visibility == Visibility.Visible;
+
+        if (!wanted)
+        {
+            _keys.Disable(); // системный индикатор возвращается
+            return;
+        }
+
+        if (!_keys.Enable() && _osdMenuItem != null)
+        {
+            // Клавиши заняла другая программа: снимаем флажок, чтобы он не врал
+            _osdMenuItem.Checked = false;
+        }
+    }
+
+    // ---------- Spotify ----------
+
+    private async Task RefreshMediaAsync()
+    {
+        if (!_mediaReady) return;
+
+        try
+        {
+            var info = await _media.GetInfoAsync();
+
+            if (info == null)
+            {
+                TitleText.Text = "Ничего не играет";
+                ArtistText.Text = "";
+                PositionText.Text = "0:00";
+                DurationText.Text = "0:00";
+                TimeBar.Value = 0;
+                PlayPauseButton.Content = "\uE102";
+                _lastTrackKey = "";
+                SetCover(null);
+                return;
+            }
+
+            TitleText.Text = string.IsNullOrWhiteSpace(info.Title) ? "Без названия" : info.Title;
+            ArtistText.Text = info.Artist;
+            PositionText.Text = FormatTime(info.Position);
+            DurationText.Text = FormatTime(info.Duration);
+            TimeBar.Value = info.Duration.TotalSeconds > 0
+                ? info.Position.TotalSeconds / info.Duration.TotalSeconds
+                : 0;
+            PlayPauseButton.Content = info.IsPlaying ? "\uE103" : "\uE102";
+
+            // Песня сменилась? Тогда начинаем загрузку обложки заново
+            string key = info.Title + "|" + info.Artist;
+            if (key != _lastTrackKey)
+            {
+                _lastTrackKey = key;
+                _coverTries = 0;
+            }
+
+            // Пробуем загрузить обложку первые 3 тика после смены песни
+            if (_coverTries < 3)
+            {
+                _coverTries++;
+                SetCover(await _media.GetCoverAsync());
+            }
+        }
+        catch
+        {
+            // Одна неудачная попытка обновления не должна ронять программу
+        }
+    }
+
+    private static string FormatTime(TimeSpan t) => $"{(int)t.TotalMinutes}:{t.Seconds:00}";
+
+    private async void PlayPause_Click(object sender, RoutedEventArgs e)
+    {
+        await _media.PlayPauseAsync();
+        await Task.Delay(200);
+        await RefreshMediaAsync();
+    }
+
+    private async void Next_Click(object sender, RoutedEventArgs e)
+    {
+        await _media.NextAsync();
+        await Task.Delay(300);
+        await RefreshMediaAsync();
+    }
+
+    private async void Prev_Click(object sender, RoutedEventArgs e)
+    {
+        await _media.PreviousAsync();
+        await Task.Delay(300);
+        await RefreshMediaAsync();
+    }
+
+    // Показать обложку (или заглушку, если cover == null)
+    private void SetCover(BitmapImage? cover)
+    {
+        if (cover == null)
+        {
+            CoverBorder.Background = _emptyCoverBrush;
+            CoverPlaceholder.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            CoverBorder.Background = new ImageBrush(cover) { Stretch = Stretch.UniformToFill };
+            CoverPlaceholder.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    // ---------- Громкость Spotify (ползунок) ----------
+
+    private void RefreshSpotifyVolume()
+    {
+        bool found = _audio.Refresh();
+        VolumeBar.Value = _audio.GetSpotifyVolume() ?? 0;
+        VolumeHit.Opacity = found ? 1 : 0.4; // блеклый, если Spotify пока не найден
+    }
+
+    private void VolumeHit_MouseDown(object sender, MouseButtonEventArgs e)
+    {
+        VolumeHit.CaptureMouse(); // «захватываем» мышь, чтобы можно было тянуть ползунок
+        SetVolumeFromMouse(e);
+    }
+
+    private void VolumeHit_MouseMove(object sender, MouseEventArgs e)
+    {
+        if (VolumeHit.IsMouseCaptured) SetVolumeFromMouse(e);
+    }
+
+    private void VolumeHit_MouseUp(object sender, MouseButtonEventArgs e)
+    {
+        VolumeHit.ReleaseMouseCapture();
+    }
+
+    private void SetVolumeFromMouse(MouseEventArgs e)
+    {
+        // Где мышь внутри полосы: от 0 (слева) до 1 (справа)
+        double ratio = Math.Clamp(e.GetPosition(VolumeHit).X / VolumeHit.ActualWidth, 0, 1);
+        VolumeBar.Value = ratio;
+        _audio.SetSpotifyVolume((float)ratio);
+    }
+
+    // ---------- Трей и выход ----------
+
+    private void CreateTrayIcon()
+    {
+        _osdMenuItem = new Forms.ToolStripMenuItem("Скрывать системный индикатор громкости")
+        {
+            Checked = true,
+            CheckOnClick = true
+        };
+        _osdMenuItem.CheckedChanged += (_, _) => UpdateVolumeKeys();
+
+        var menu = new Forms.ContextMenuStrip();
+        menu.Items.Add("Показать / скрыть", null, (_, _) => ToggleVisible());
+        menu.Items.Add("Новый диалог с Claude", null, (_, _) =>
+        {
+            _chat.ResetConversation();
+            ChatAnswer.Text = "Спросите что-нибудь…";
+        });
+        menu.Items.Add(_osdMenuItem);
+        menu.Items.Add("Выход", null, (_, _) => ExitApp());
+
+        _tray = new Forms.NotifyIcon
+        {
+            Icon = System.Drawing.SystemIcons.Application,
+            Text = "Dynamic Island",
+            ContextMenuStrip = menu,
+            Visible = true
+        };
+    }
+
+    private void ToggleVisible()
+    {
+        Visibility = Visibility == Visibility.Visible
+            ? Visibility.Collapsed
+            : Visibility.Visible;
+
+        // Островок скрыт: возвращаем системный индикатор, иначе громкость будет без обратной связи
+        UpdateVolumeKeys();
+    }
+
+    private void ExitApp()
+    {
+        _keys.Dispose(); // первым делом возвращаем системный индикатор
+
+        if (_tray != null)
+        {
+            _tray.Visible = false;
+            _tray.Dispose();
+        }
+
+        _chat.Dispose();
+        _wifi.Dispose();
+        _brightness.Dispose();
+        _audio.Dispose();
+        System.Windows.Application.Current.Shutdown();
+    }
+}

@@ -1528,7 +1528,7 @@ public partial class MainWindow : Window
 
         _tray = new Forms.NotifyIcon
         {
-            Icon = System.Drawing.SystemIcons.Application,
+            Icon = LoadTrayIcon(),
             Text = "Dynamic Island",
             ContextMenuStrip = menu,
             Visible = true
@@ -1541,6 +1541,21 @@ public partial class MainWindow : Window
         _settings.HideSystemVolumeOsd = _osdMenuItem!.Checked;
         SettingsService.Save(_settings);
         UpdateVolumeKeys();
+    }
+
+    // Значок приложения нужного для трея размера (16 px при 100%, 20 при 125% и т. д.)
+    private static System.Drawing.Icon LoadTrayIcon()
+    {
+        try
+        {
+            var info = Application.GetResourceStream(new Uri("pack://application:,,,/Assets/app.ico"));
+            using var stream = info.Stream;
+            return new System.Drawing.Icon(stream, Forms.SystemInformation.SmallIconSize);
+        }
+        catch
+        {
+            return System.Drawing.SystemIcons.Application;
+        }
     }
 
     private void ToggleVisible()

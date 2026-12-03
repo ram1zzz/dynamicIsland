@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using Windows.Media.Control;
@@ -19,21 +20,95 @@ public class MediaService
 {
     private GlobalSystemMediaTransportControlsSessionManager? _manager;
 
+    private readonly object _lock = new();
+
+    // Плееры, на события которых мы подписаны
+    private readonly List<GlobalSystemMediaTransportControlsSession> _watched = new();
+
+    // Событие: что-то изменилось (песня, пауза/игра, открылся или закрылся плеер).
+    // Приходит из фонового потока!
+    public event Action? Changed;
+
     // Подключаемся к менеджеру медиа-сессий Windows (делается один раз)
     public async Task InitAsync()
     {
         _manager = await GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
+
+        // Плееры открываются и закрываются: каждый раз переподписываемся на всех
+        _manager.SessionsChanged += (_, _) =>
+        {
+            WatchAllSessions();
+            Changed?.Invoke();
+        };
+        _manager.CurrentSessionChanged += (_, _) => Changed?.Invoke();
+        WatchAllSessions();
     }
 
-    // Ищем сессию Spotify. Если её нет, берём любой текущий плеер
+    // Следим за всеми плеерами сразу: какой показывать, зависит от того, какой играет
+    private void WatchAllSessions()
+    {
+        lock (_lock)
+        {
+            foreach (var old in _watched)
+            {
+                try
+                {
+                    old.PlaybackInfoChanged -= OnPlaybackInfoChanged;
+                    old.MediaPropertiesChanged -= OnMediaPropertiesChanged;
+                }
+                catch { }
+            }
+            _watched.Clear();
+
+            if (_manager == null) return;
+
+            try
+            {
+                foreach (var session in _manager.GetSessions())
+                {
+                    session.PlaybackInfoChanged += OnPlaybackInfoChanged;
+                    session.MediaPropertiesChanged += OnMediaPropertiesChanged;
+                    _watched.Add(session);
+                }
+            }
+            catch
+            {
+                // плеер закрылся прямо во время подписки — следующее событие всё поправит
+            }
+        }
+    }
+
+    private void OnPlaybackInfoChanged(GlobalSystemMediaTransportControlsSession sender,
+        PlaybackInfoChangedEventArgs args) => Changed?.Invoke();
+
+    private void OnMediaPropertiesChanged(GlobalSystemMediaTransportControlsSession sender,
+        MediaPropertiesChangedEventArgs args) => Changed?.Invoke();
+
+    // Какой плеер показывать. Приоритет:
+    // 1) играющий Spotify, 2) любой играющий плеер, 3) Spotify на паузе, 4) текущий плеер Windows
     private GlobalSystemMediaTransportControlsSession? GetSession()
     {
         if (_manager == null) return null;
 
-        var spotify = _manager.GetSessions().FirstOrDefault(s =>
-            s.SourceAppUserModelId.Contains("Spotify", StringComparison.OrdinalIgnoreCase));
+        var sessions = _manager.GetSessions();
 
-        return spotify ?? _manager.GetCurrentSession();
+        static bool IsSpotify(GlobalSystemMediaTransportControlsSession s) =>
+            s.SourceAppUserModelId.Contains("Spotify", StringComparison.OrdinalIgnoreCase);
+
+        static bool IsPlaying(GlobalSystemMediaTransportControlsSession s)
+        {
+            try
+            {
+                return s.GetPlaybackInfo().PlaybackStatus ==
+                       GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+            }
+            catch { return false; }
+        }
+
+        return sessions.FirstOrDefault(s => IsSpotify(s) && IsPlaying(s))
+            ?? sessions.FirstOrDefault(IsPlaying)
+            ?? sessions.FirstOrDefault(IsSpotify)
+            ?? _manager.GetCurrentSession();
     }
 
     // Собираем всю информацию о текущей песне

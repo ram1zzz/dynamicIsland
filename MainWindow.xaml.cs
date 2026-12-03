@@ -45,7 +45,30 @@ public partial class MainWindow : Window
 
     private string _lastTrackKey = "";
     private int _coverTries;
+    private bool _coverLoaded;
     private Brush? _emptyCoverBrush;
+    private Brush? _emptyCompactCoverBrush;
+
+    // Обновление медиа может прийти одновременно от таймера, событий и кнопок:
+    // выполняем по одному, а лишние запросы склеиваем в один повтор
+    private bool _mediaRefreshing;
+    private bool _mediaRefreshPending;
+
+    // ---------- Живой свёрнутый вид ----------
+    private const double CompactWidth = 176;      // спокойная «таблетка»: время, громкость и батарея
+    private const double CompactMusicWidth = 220; // «таблетка» с обложкой и эквалайзером
+    private bool _musicLive;     // в свёрнутом виде показываем музыку, а не надпись
+    private bool _musicPlaying;  // музыка именно играет (не на паузе)
+    private bool _eqRunning;     // полоски эквалайзера сейчас анимируются
+    private readonly List<ScaleTransform> _eqBars = new();
+    private readonly SolidColorBrush _eqBrush = new(Colors.White); // цвет полосок = цвет обложки
+
+    // После паузы ещё немного показываем музыку, потом возвращаем время и батарею
+    private readonly DispatcherTimer _pauseTimer = new() { Interval = TimeSpan.FromSeconds(5) };
+
+    // Часы и заряд в спокойном виде. Тик раз в секунду дешёвый: текст меняется, только когда нужно
+    private readonly DispatcherTimer _clockTimer = new() { Interval = TimeSpan.FromSeconds(1) };
+    private int _batteryTick;   // заряд читаем не каждую секунду, а раз в 10 тиков
 
     // Цвета заполнения батареи
     private static readonly Brush ChargingBrush = new SolidColorBrush(Color.FromRgb(0x34, 0xC7, 0x59)); // зелёный
@@ -55,7 +78,22 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         _emptyCoverBrush = CoverBorder.Background;
+        _emptyCompactCoverBrush = CompactCover.Background;
         Loaded += OnLoaded;
+        BuildEqualizer();
+
+        _pauseTimer.Tick += (_, _) =>
+        {
+            _pauseTimer.Stop();
+            SetMusicLive(false);
+        };
+
+        _clockTimer.Tick += (_, _) => RefreshCompactIdle();
+        RefreshCompactIdle(forceBattery: true);
+        _clockTimer.Start();
+
+        // Зарядку подключили или отключили — обновляем значок сразу, не дожидаясь таймера
+        Microsoft.Win32.SystemEvents.PowerModeChanged += OnPowerModeChanged;
 
         // Список страниц: порядок = порядок переключения
         _pages.Add(SpotifyPage);
@@ -108,6 +146,7 @@ public partial class MainWindow : Window
         // Следим за общей громкостью, яркостью и сетью
         _audio.StartMasterWatch();
         MasterBar.Value = _audio.GetMasterVolume();
+        CompactVolumeIcon.Text = GetVolumeIcon(_audio.GetMasterVolume(), _audio.IsMasterMuted());
         _brightness.Start();
         _wifi.Start();
 
@@ -119,8 +158,11 @@ public partial class MainWindow : Window
 
         try
         {
+            // Windows сама сообщает о смене песни и паузе: свёрнутый вид реагирует сразу
+            _media.Changed += () => Dispatcher.InvokeAsync(() => _ = RefreshMediaAsync());
             await _media.InitAsync();
             _mediaReady = true;
+            await RefreshMediaAsync(); // вдруг музыка уже играет
         }
         catch
         {
@@ -158,7 +200,7 @@ public partial class MainWindow : Window
         _activeToast = null;
 
         AnimateSize(380, 120);
-        FadeTo(CompactText, 0);
+        HideCompact();
         FadeTo(ExpandedPanel, 1);
         ExpandedPanel.IsHitTestVisible = true;
 
@@ -185,9 +227,222 @@ public partial class MainWindow : Window
         _timer.Stop(); // свёрнуты: незачем тратить ресурсы на обновление
         ExpandedPanel.IsHitTestVisible = false;
 
-        AnimateSize(140, 36);
-        FadeTo(CompactText, 1);
         FadeTo(ExpandedPanel, 0);
+        ShowCompact();
+    }
+
+    // ---------- Свёрнутый вид: надпись или музыка ----------
+
+    // Свёрнутый вид сейчас на экране (не раскрыт и не показывает всплывашку)
+    private bool IsCompactShown => !_isHovered && !_toastVisible;
+
+    // Вернуться к свёрнутому виду: с музыкой, если она играет, иначе с надписью
+    private void ShowCompact()
+    {
+        AnimateSize(_musicLive ? CompactMusicWidth : CompactWidth, 36);
+        FadeTo(CompactIdle, _musicLive ? 0 : 1);
+        FadeTo(CompactMusic, _musicLive ? 1 : 0);
+        UpdateEqualizer();
+    }
+
+    // Убрать свёрнутый вид (островок раскрывается или показывает всплывашку)
+    private void HideCompact()
+    {
+        FadeTo(CompactIdle, 0);
+        FadeTo(CompactMusic, 0);
+        UpdateEqualizer();
+    }
+
+    private void SetMusicLive(bool live)
+    {
+        if (live == _musicLive) return;
+        _musicLive = live;
+
+        if (IsCompactShown) ShowCompact(); // плавно меняем ширину и содержимое
+        else UpdateEqualizer();
+    }
+
+    // Решаем по свежим данным плеера, показывать ли музыку в свёрнутом виде
+    private void UpdateMusicLive(MediaInfo? info)
+    {
+        _musicPlaying = info?.IsPlaying == true;
+
+        if (info == null)
+        {
+            // Плеер закрыли: сразу возвращаем надпись
+            _pauseTimer.Stop();
+            SetMusicLive(false);
+        }
+        else if (info.IsPlaying)
+        {
+            _pauseTimer.Stop();
+            SetMusicLive(true);
+        }
+        else if (_musicLive && !_pauseTimer.IsEnabled)
+        {
+            // Пауза: полоски замирают, а через несколько секунд вид сворачивается в надпись
+            _pauseTimer.Start();
+        }
+
+        UpdateEqualizer();
+    }
+
+    // ---------- Спокойный вид: часы и батарея ----------
+
+    private void RefreshCompactIdle(bool forceBattery = false)
+    {
+        string time = DateTime.Now.ToString("H:mm");
+        if (ClockText.Text != time) ClockText.Text = time;
+
+        if (!forceBattery && ++_batteryTick < 10) return;
+        _batteryTick = 0;
+
+        var info = BatteryService.Read();
+
+        // На ПК без батареи показываем только время
+        CompactBattery.Visibility = info.HasBattery ? Visibility.Visible : Visibility.Collapsed;
+        if (!info.HasBattery) return;
+
+        CompactBatteryText.Text = $"{info.Percent}%";
+
+        // Внутренняя ширина мини-батареи = 17 пикселей (22 минус рамка и отступы)
+        CompactBatteryFill.Width = Math.Max(1.5, 17 * info.Percent / 100.0);
+        CompactBatteryFill.Background = GetBatteryBrush(info);
+    }
+
+    private void OnPowerModeChanged(object sender, Microsoft.Win32.PowerModeChangedEventArgs e)
+    {
+        if (e.Mode == Microsoft.Win32.PowerModes.StatusChange)
+            Dispatcher.InvokeAsync(() => RefreshCompactIdle(forceBattery: true));
+    }
+
+    // Цвет заряда: зелёный при зарядке, красный при низком заряде, иначе белый
+    private static Brush GetBatteryBrush(BatteryInfo info)
+    {
+        if (info.IsCharging) return ChargingBrush;
+        if (info.HasBattery && info.Percent <= 15 && !info.IsPluggedIn) return LowBrush;
+        return Brushes.White;
+    }
+
+    // ---------- Эквалайзер ----------
+
+    private void BuildEqualizer()
+    {
+        Equalizer.Children.Clear();
+        _eqBars.Clear();
+
+        for (int i = 0; i < 4; i++)
+        {
+            var scale = new ScaleTransform(1, 0.25);
+            var bar = new Rectangle
+            {
+                Width = 3,
+                Height = 16,
+                RadiusX = 1.5,
+                RadiusY = 1.5,
+                Margin = new Thickness(1.5, 0, 1.5, 0),
+                Fill = _eqBrush,
+                RenderTransformOrigin = new Point(0.5, 0.5), // растут от центра вверх и вниз
+                RenderTransform = scale
+            };
+
+            Equalizer.Children.Add(bar);
+            _eqBars.Add(scale);
+        }
+    }
+
+    // Анимация нужна, только если полоски видны и музыка играет — иначе не тратим ресурсы
+    private void UpdateEqualizer()
+    {
+        bool run = _musicLive && _musicPlaying && IsCompactShown && Visibility == Visibility.Visible;
+        if (run == _eqRunning) return;
+        _eqRunning = run;
+
+        if (run) StartEqualizer();
+        else StopEqualizer();
+    }
+
+    private void StartEqualizer()
+    {
+        // У каждой полоски свой «ритм» из случайных высот, чтобы не дёргались синхронно
+        var random = new Random();
+
+        for (int i = 0; i < _eqBars.Count; i++)
+        {
+            var animation = new DoubleAnimationUsingKeyFrames { RepeatBehavior = RepeatBehavior.Forever };
+            var ease = new SineEase { EasingMode = EasingMode.EaseInOut };
+            double time = 0;
+            double first = 0.3 + random.NextDouble() * 0.7;
+
+            animation.KeyFrames.Add(new EasingDoubleKeyFrame(first, KeyTime.FromTimeSpan(TimeSpan.Zero)));
+            for (int k = 0; k < 6; k++)
+            {
+                time += 0.18 + random.NextDouble() * 0.17;
+                double height = 0.2 + random.NextDouble() * 0.8;
+                animation.KeyFrames.Add(new EasingDoubleKeyFrame(height,
+                    KeyTime.FromTimeSpan(TimeSpan.FromSeconds(time)), ease));
+            }
+            // Возвращаемся к первой высоте, чтобы повтор был без рывка
+            time += 0.25;
+            animation.KeyFrames.Add(new EasingDoubleKeyFrame(first,
+                KeyTime.FromTimeSpan(TimeSpan.FromSeconds(time)), ease));
+
+            _eqBars[i].BeginAnimation(ScaleTransform.ScaleYProperty, animation);
+        }
+    }
+
+    private void StopEqualizer()
+    {
+        // Плавно опускаем полоски в «спокойное» положение
+        foreach (var scale in _eqBars)
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty,
+                new DoubleAnimation(0.25, TimeSpan.FromMilliseconds(250)));
+    }
+
+    // Основной цвет обложки: насыщенные пиксели весят больше, чтобы серый фон не «съедал» цвет
+    private static Color GetAccentColor(BitmapSource cover)
+    {
+        try
+        {
+            var small = new TransformedBitmap(cover,
+                new ScaleTransform(16.0 / cover.PixelWidth, 16.0 / cover.PixelHeight));
+            var pixels32 = new FormatConvertedBitmap(small, PixelFormats.Bgra32, null, 0);
+
+            int w = pixels32.PixelWidth, h = pixels32.PixelHeight;
+            var px = new byte[w * h * 4];
+            pixels32.CopyPixels(px, w * 4, 0);
+
+            double r = 0, g = 0, b = 0, total = 0;
+            for (int i = 0; i < px.Length; i += 4)
+            {
+                byte pb = px[i], pg = px[i + 1], pr = px[i + 2];
+                int max = Math.Max(pr, Math.Max(pg, pb));
+                int min = Math.Min(pr, Math.Min(pg, pb));
+
+                double weight = 0.05 + (max - min) / 255.0;  // насыщенность
+                if (max < 40) weight *= 0.2;                  // почти чёрные пиксели почти не учитываем
+
+                r += pr * weight; g += pg * weight; b += pb * weight; total += weight;
+            }
+
+            r /= total; g /= total; b /= total;
+
+            // Почти серый цвет — берём белый, иначе на чёрном фоне будет скучно
+            double top = Math.Max(r, Math.Max(g, b));
+            double bottom = Math.Min(r, Math.Min(g, b));
+            if (top - bottom < 25) return Colors.White;
+
+            // Осветляем, чтобы полоски были хорошо видны на чёрном
+            double k = top < 210 ? 210 / Math.Max(top, 1) : 1;
+            return Color.FromRgb(
+                (byte)Math.Min(255, r * k),
+                (byte)Math.Min(255, g * k),
+                (byte)Math.Min(255, b * k));
+        }
+        catch
+        {
+            return Colors.White;
+        }
     }
 
     // ---------- Страницы ----------
@@ -377,13 +632,7 @@ public partial class MainWindow : Window
         BatteryFill.BeginAnimation(WidthProperty,
             new DoubleAnimation(fillWidth, TimeSpan.FromMilliseconds(300)));
 
-        // Цвет: зелёный при зарядке, красный при низком заряде, иначе белый
-        if (info.IsCharging)
-            BatteryFill.Background = ChargingBrush;
-        else if (info.HasBattery && info.Percent <= 15 && !info.IsPluggedIn)
-            BatteryFill.Background = LowBrush;
-        else
-            BatteryFill.Background = Brushes.White;
+        BatteryFill.Background = GetBatteryBrush(info);
     }
 
     // ---------- Всплывашки (громкость, яркость, Wi-Fi) ----------
@@ -391,18 +640,20 @@ public partial class MainWindow : Window
     private void ShowVolumeToast(float volume, bool muted)
     {
         double shown = muted ? 0 : volume;
+        string icon = GetVolumeIcon(volume, muted);
 
-        // Значок зависит от уровня громкости
-        string icon = muted ? "\uE74F" : volume switch
-        {
-            <= 0f => "\uE992",
-            < 0.34f => "\uE993",
-            < 0.67f => "\uE994",
-            _ => "\uE995"
-        };
-
+        CompactVolumeIcon.Text = icon; // значок в спокойном виде тоже обновляем
         ShowToast(icon, shown, (int)Math.Round(shown * 100));
     }
+
+    // Значок зависит от уровня громкости: перечёркнутый, без волн, 1, 2 или 3 волны
+    private static string GetVolumeIcon(float volume, bool muted) => muted ? "\uE74F" : volume switch
+    {
+        <= 0f => "\uE992",
+        < 0.34f => "\uE993",
+        < 0.67f => "\uE994",
+        _ => "\uE995"
+    };
 
     private void ShowBrightnessToast(int percent)
     {
@@ -461,7 +712,7 @@ public partial class MainWindow : Window
         if (!_toastVisible)
         {
             _toastVisible = true;
-            FadeTo(CompactText, 0);
+            HideCompact();
         }
 
         AnimateSize(width, 44);
@@ -481,8 +732,7 @@ public partial class MainWindow : Window
         if (_activeToast != null) FadeTo(_activeToast, 0);
         _activeToast = null;
 
-        AnimateSize(140, 36);
-        FadeTo(CompactText, 1);
+        ShowCompact();
     }
 
     // ---------- Перехват клавиш громкости ----------
@@ -515,6 +765,31 @@ public partial class MainWindow : Window
     {
         if (!_mediaReady) return;
 
+        // Уже обновляемся? Просто отмечаем, что после этого нужно обновиться ещё раз
+        if (_mediaRefreshing)
+        {
+            _mediaRefreshPending = true;
+            return;
+        }
+
+        _mediaRefreshing = true;
+        try
+        {
+            do
+            {
+                _mediaRefreshPending = false;
+                await RefreshMediaOnceAsync();
+            }
+            while (_mediaRefreshPending);
+        }
+        finally
+        {
+            _mediaRefreshing = false;
+        }
+    }
+
+    private async Task RefreshMediaOnceAsync()
+    {
         try
         {
             var info = await _media.GetInfoAsync();
@@ -529,6 +804,7 @@ public partial class MainWindow : Window
                 PlayPauseButton.Content = "\uE102";
                 _lastTrackKey = "";
                 SetCover(null);
+                UpdateMusicLive(null);
                 return;
             }
 
@@ -541,25 +817,43 @@ public partial class MainWindow : Window
                 : 0;
             PlayPauseButton.Content = info.IsPlaying ? "\uE103" : "\uE102";
 
+            UpdateMusicLive(info);
+
             // Песня сменилась? Тогда начинаем загрузку обложки заново
             string key = info.Title + "|" + info.Artist;
             if (key != _lastTrackKey)
             {
                 _lastTrackKey = key;
                 _coverTries = 0;
+                _coverLoaded = false;
             }
 
-            // Пробуем загрузить обложку первые 3 тика после смены песни
-            if (_coverTries < 3)
+            // Плееры часто отдают обложку с опозданием, поэтому пробуем до 3 раз
+            if (!_coverLoaded && _coverTries < 3)
             {
                 _coverTries++;
-                SetCover(await _media.GetCoverAsync());
+                var cover = await _media.GetCoverAsync();
+
+                if (key == _lastTrackKey) // пока грузили, песня могла снова смениться
+                {
+                    SetCover(cover);
+                    _coverLoaded = cover != null;
+
+                    // Не вышло — пробуем ещё раз чуть позже (даже если островок свёрнут и таймер стоит)
+                    if (!_coverLoaded && _coverTries < 3) _ = RetryCoverLaterAsync();
+                }
             }
         }
         catch
         {
             // Одна неудачная попытка обновления не должна ронять программу
         }
+    }
+
+    private async Task RetryCoverLaterAsync()
+    {
+        await Task.Delay(1000);
+        await RefreshMediaAsync();
     }
 
     private static string FormatTime(TimeSpan t) => $"{(int)t.TotalMinutes}:{t.Seconds:00}";
@@ -592,12 +886,25 @@ public partial class MainWindow : Window
         {
             CoverBorder.Background = _emptyCoverBrush;
             CoverPlaceholder.Visibility = Visibility.Visible;
+            CompactCover.Background = _emptyCompactCoverBrush;
+            CompactCoverPlaceholder.Visibility = Visibility.Visible;
         }
         else
         {
-            CoverBorder.Background = new ImageBrush(cover) { Stretch = Stretch.UniformToFill };
+            // Одну и ту же кисть можно использовать в двух местах
+            var brush = new ImageBrush(cover) { Stretch = Stretch.UniformToFill };
+            brush.Freeze();
+
+            CoverBorder.Background = brush;
             CoverPlaceholder.Visibility = Visibility.Collapsed;
+            CompactCover.Background = brush;
+            CompactCoverPlaceholder.Visibility = Visibility.Collapsed;
         }
+
+        // Полоски эквалайзера плавно перекрашиваются в цвет обложки
+        var accent = cover != null ? GetAccentColor(cover) : Colors.White;
+        _eqBrush.BeginAnimation(SolidColorBrush.ColorProperty,
+            new ColorAnimation(accent, TimeSpan.FromMilliseconds(400)));
     }
 
     // ---------- Громкость Spotify (ползунок) ----------
@@ -691,6 +998,7 @@ public partial class MainWindow : Window
 
         // Островок скрыт: возвращаем системный индикатор, иначе громкость будет без обратной связи
         UpdateVolumeKeys();
+        UpdateEqualizer(); // скрытому островку анимация не нужна
     }
 
     // «Выход» в трее просто закрывает окно, а уборка происходит в OnClosed —
@@ -710,6 +1018,9 @@ public partial class MainWindow : Window
 
         _timer.Stop();
         _toastTimer.Stop();
+        _pauseTimer.Stop();
+        _clockTimer.Stop();
+        Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         _keys.Dispose(); // первым делом возвращаем системный индикатор
 
         if (_tray != null)

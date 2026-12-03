@@ -42,9 +42,53 @@
             MouseEnter="Island_MouseEnter" MouseLeave="Island_MouseLeave"
             MouseWheel="Island_MouseWheel">
         <Grid>
-            <!-- Надпись в свёрнутом состоянии -->
-            <TextBlock x:Name="CompactText" Text="Dynamic Island" Foreground="White"
-                       HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            <!-- Спокойный свёрнутый вид: время слева, громкость и заряд справа -->
+            <Grid x:Name="CompactIdle" Height="36" VerticalAlignment="Top">
+                <TextBlock x:Name="ClockText" Text="--:--" Foreground="White"
+                           FontSize="13" FontWeight="SemiBold"
+                           HorizontalAlignment="Left" VerticalAlignment="Center"
+                           Margin="16,0,0,0"/>
+
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right"
+                            VerticalAlignment="Center" Margin="0,0,14,0">
+
+                    <!-- Значок текущей громкости (меняется вместе с уровнем звука) -->
+                    <TextBlock x:Name="CompactVolumeIcon" Text="&#xE995;"
+                               FontFamily="Segoe MDL2 Assets" FontSize="12" Foreground="White"
+                               VerticalAlignment="Center"/>
+
+                    <StackPanel x:Name="CompactBattery" Orientation="Horizontal"
+                                VerticalAlignment="Center" Margin="10,0,0,0">
+                        <TextBlock x:Name="CompactBatteryText" Text="--%" Foreground="White"
+                                   FontSize="12" VerticalAlignment="Center" Margin="0,0,5,0"/>
+
+                        <!-- Мини-батарея: рамка + заполнение + «носик» -->
+                        <Border Width="22" Height="11" CornerRadius="3.5" BorderBrush="#BBFFFFFF"
+                                BorderThickness="1" Padding="1.5" VerticalAlignment="Center">
+                            <Border x:Name="CompactBatteryFill" Width="0" CornerRadius="1.5"
+                                    HorizontalAlignment="Left" Background="White"/>
+                        </Border>
+                        <Border Width="1.5" Height="4" CornerRadius="0,1,1,0" Background="#BBFFFFFF"
+                                Margin="1,0,0,0" VerticalAlignment="Center"/>
+                    </StackPanel>
+                </StackPanel>
+            </Grid>
+
+            <!-- Свёрнутый вид, когда играет музыка: мини-обложка слева, эквалайзер справа -->
+            <Grid x:Name="CompactMusic" Height="36" VerticalAlignment="Top"
+                  Opacity="0" IsHitTestVisible="False">
+                <Border x:Name="CompactCover" Width="24" Height="24" CornerRadius="7"
+                        Background="#22FFFFFF" HorizontalAlignment="Left" Margin="7,0,0,0">
+                    <TextBlock x:Name="CompactCoverPlaceholder" Text="♪" Foreground="#88FFFFFF"
+                               FontSize="12" HorizontalAlignment="Center"
+                               VerticalAlignment="Center"/>
+                </Border>
+
+                <!-- Полоски эквалайзера создаются кодом -->
+                <StackPanel x:Name="Equalizer" Orientation="Horizontal" Height="16"
+                            HorizontalAlignment="Right" VerticalAlignment="Center"
+                            Margin="0,0,13,0"/>
+            </Grid>
 
             <!-- Всплывашка громкости и яркости -->
             <Grid x:Name="VolumePanel" Width="220" Height="44"

@@ -77,6 +77,12 @@ public class AudioService : IDisposable, IMMNotificationClient
         catch { return 0f; }
     }
 
+    public bool IsMasterMuted()
+    {
+        try { return GetEndpointVolume()?.Mute ?? false; }
+        catch { return false; }
+    }
+
     // Изменить общую громкость на delta (например, +0.02 = на 2% громче)
     public void ChangeMasterVolume(float delta)
     {

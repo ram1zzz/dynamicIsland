@@ -454,7 +454,10 @@
 
                         <!-- Справа: интернет и ночной свет -->
                         <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,24,0">
-                            <Border Background="#1AFFFFFF" CornerRadius="12" Padding="10,7" Margin="0,0,0,6">
+                            <!-- Интернет / Wi-Fi: синяя плитка при подключении, клик открывает список сетей -->
+                            <Border x:Name="ControlNetTile" Background="#1AFFFFFF" CornerRadius="12"
+                                    Padding="10,7" Margin="0,0,0,6" Cursor="Hand"
+                                    MouseLeftButtonUp="ControlNetTile_Click">
                                 <Grid>
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="Auto"/>

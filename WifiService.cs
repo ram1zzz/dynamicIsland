@@ -5,6 +5,8 @@ using Windows.Networking.Connectivity;
 
 namespace DynamicIsland;
 
+public record InternetStatus(string Icon, string Name, string Status, bool IsWifiConnected);
+
 public class WifiService : IDisposable
 {
     private readonly object _lock = new();
@@ -59,13 +61,19 @@ public class WifiService : IDisposable
         }
     }
 
-    // Состояние интернета для вкладки «Управление»: значок, название сети, статус
-    public static (string Icon, string Name, string Status) GetInternetStatus()
+    // Состояние интернета для вкладки «Управление»: значок, название сети, статус, активен ли Wi-Fi
+    public static InternetStatus GetInternetStatus()
     {
         try
         {
             var profile = NetworkInformation.GetInternetConnectionProfile();
-            if (profile == null) return ("", "Нет подключения", "Сеть не найдена");
+            if (profile == null)
+            {
+                string? fallbackWifi = ReadWifiName();
+                return fallbackWifi != null
+                    ? new("\uE701", fallbackWifi, "Без интернета", true)
+                    : new("\uF384", "Нет подключения", "Сеть не найдена", false);
+            }
 
             string status = profile.GetNetworkConnectivityLevel() switch
             {
@@ -75,14 +83,14 @@ public class WifiService : IDisposable
             };
 
             if (profile.IsWlanConnectionProfile)
-                return ("", ReadWifiName() ?? profile.ProfileName, status);
+                return new("\uE701", ReadWifiName() ?? profile.ProfileName, status, true);
             if (profile.IsWwanConnectionProfile)
-                return ("", profile.ProfileName, status);
-            return ("", "Ethernet", status);
+                return new("\uEC3B", profile.ProfileName, status, false);
+            return new("\uE839", "Ethernet", status, false);
         }
         catch
         {
-            return ("", "Нет данных", "");
+            return new("\uF384", "Нет данных", "", false);
         }
     }
 

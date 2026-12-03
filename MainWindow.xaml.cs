@@ -55,6 +55,9 @@ public partial class MainWindow : Window
     private int _chatRequestId;   // номер текущего вопроса: устаревшие ответы не должны затирать новый чат
     private Popup? _modelMenu; // меню выбора модели
     private long _modelMenuClosedOnButtonTick;
+    private Popup? _wifiMenu;  // меню выбора Wi-Fi сети
+    private long _wifiMenuClosedOnTileTick;
+    private bool _wifiBusy;
     private FrameworkElement? _activeToast; // какая именно (громкость/яркость или Wi-Fi)
 
     // Страницы раскрытого островка
@@ -187,7 +190,11 @@ public partial class MainWindow : Window
             Dispatcher.InvokeAsync(() => ShowBrightnessToast(percent));
 
         _wifi.WifiChanged += name =>
-            Dispatcher.InvokeAsync(() => ShowWifiToast(name));
+            Dispatcher.InvokeAsync(() =>
+            {
+                ShowWifiToast(name);
+                if (_isHovered && _pageIndex == 3) _ = RefreshControlsAsync(full: false);
+            });
 
         // Устройство подключилось/отключилось: если страница устройств на экране, обновляем её
         _devices.Changed += () => Dispatcher.InvokeAsync(() =>
@@ -304,8 +311,8 @@ public partial class MainWindow : Window
 
     private void Island_MouseLeave(object sender, MouseEventArgs e)
     {
-        // Открыто меню выбора модели: мышь ушла в него, а не с островка
-        if (_modelMenu?.IsOpen == true) return;
+        // Открыто всплывающее меню: мышь ушла в него, а не с островка
+        if (_modelMenu?.IsOpen == true || _wifiMenu?.IsOpen == true) return;
 
         // Пока вы печатаете в чате, островок не сворачиваем
         if (ChatInput.IsKeyboardFocused) return;
@@ -692,7 +699,7 @@ public partial class MainWindow : Window
     // Курсор ушёл из поля ввода: если мышь не на островке, сворачиваем его
     private void ChatInput_LostKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
     {
-        if (_modelMenu?.IsOpen == true) return; // фокус ушёл в меню выбора модели
+        if (_modelMenu?.IsOpen == true || _wifiMenu?.IsOpen == true) return; // фокус ушёл во всплывающее меню
         if (!Island.IsMouseOver) Collapse();
     }
 
@@ -991,12 +998,10 @@ public partial class MainWindow : Window
                 Task<int?>? brightnessTask = doFull ? Task.Run(BrightnessService.GetLevel) : null;
                 Task<bool?>? nightLightTask = doFull ? Task.Run(NightLightService.IsEnabled) : null;
 
-                var (icon, name, status) = await netTask;
+                var net = await netTask;
                 if (_cleanedUp) return;
 
-                ControlNetIcon.Text = icon;
-                ControlNetName.Text = name;
-                ControlNetStatus.Text = status;
+                UpdateControlNetTile(net);
 
                 if (doFull)
                 {
@@ -1048,6 +1053,487 @@ public partial class MainWindow : Window
         hit.MouseLeftButtonDown += (_, e) => { hit.CaptureMouse(); Apply(e); };
         hit.MouseMove += (_, e) => { if (hit.IsMouseCaptured) Apply(e); };
         hit.MouseLeftButtonUp += (_, _) => hit.ReleaseMouseCapture();
+    }
+
+    // Плитка интернета: горит синим, когда подключён Wi-Fi
+    private void UpdateControlNetTile(InternetStatus net)
+    {
+        ControlNetIcon.Text = net.Icon;
+        ControlNetName.Text = net.Name;
+        ControlNetStatus.Text = net.Status;
+        ControlNetTile.Background = net.IsWifiConnected
+            ? new SolidColorBrush(Color.FromArgb(0xCC, 0x0A, 0x84, 0xFF))
+            : new SolidColorBrush(Color.FromArgb(0x1A, 0xFF, 0xFF, 0xFF));
+        ControlNetStatus.Foreground = new SolidColorBrush(
+            net.IsWifiConnected ? Color.FromArgb(0xDD, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x99, 0xFF, 0xFF, 0xFF));
+    }
+
+    private const double WifiMenuWidth = 250;
+
+    // Клик по плитке интернета: открываем/закрываем меню сетей Wi-Fi
+    private void ControlNetTile_Click(object sender, MouseButtonEventArgs e)
+    {
+        if (_wifiMenu?.IsOpen == true)
+        {
+            _wifiMenu.IsOpen = false;
+            return;
+        }
+
+        if (Environment.TickCount64 - _wifiMenuClosedOnTileTick < 300)
+        {
+            _wifiMenuClosedOnTileTick = 0;
+            return;
+        }
+
+        ShowWifiMenu();
+    }
+
+    private void ShowWifiMenu()
+    {
+        var listPanel = new StackPanel();
+        var scroll = new ScrollViewer
+        {
+            MaxHeight = 220,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Hidden,
+            Content = listPanel
+        };
+
+        var statusText = new TextBlock
+        {
+            Foreground = new SolidColorBrush(Color.FromArgb(0xCC, 0xFF, 0xFF, 0xFF)),
+            FontSize = 10.5,
+            Margin = new Thickness(8, 4, 8, 2),
+            TextWrapping = TextWrapping.Wrap,
+            Visibility = Visibility.Collapsed
+        };
+
+        // Панель ввода пароля для новой защищённой сети
+        var passwordTitle = new TextBlock
+        {
+            Foreground = Brushes.White,
+            FontSize = 11,
+            FontWeight = FontWeights.SemiBold,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            Margin = new Thickness(0, 0, 0, 5)
+        };
+        var passwordBox = new PasswordBox
+        {
+            Background = new SolidColorBrush(Color.FromArgb(0x22, 0xFF, 0xFF, 0xFF)),
+            Foreground = Brushes.White,
+            CaretBrush = Brushes.White,
+            BorderThickness = new Thickness(0),
+            Padding = new Thickness(8, 5, 8, 5),
+            FontSize = 11.5
+        };
+        var connectBtn = CreateSmallMenuButton("Подкл.", isPrimary: true);
+        var cancelBtn = CreateSmallMenuButton("Отмена", isPrimary: false);
+        cancelBtn.Margin = new Thickness(6, 0, 0, 0);
+
+        var passwordActions = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Margin = new Thickness(0, 6, 0, 0)
+        };
+        passwordActions.Children.Add(connectBtn);
+        passwordActions.Children.Add(cancelBtn);
+
+        var passwordStack = new StackPanel();
+        passwordStack.Children.Add(passwordTitle);
+        passwordStack.Children.Add(passwordBox);
+        passwordStack.Children.Add(passwordActions);
+
+        var passwordPanel = new Border
+        {
+            Background = new SolidColorBrush(Color.FromArgb(0x18, 0xFF, 0xFF, 0xFF)),
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(8),
+            Margin = new Thickness(4, 6, 4, 2),
+            Visibility = Visibility.Collapsed,
+            Child = passwordStack
+        };
+
+        WifiNetworkItem? pendingNetwork = null;
+
+        // Шапка меню: заголовок + «Обновить» + «Список Windows»
+        var header = new Grid { Margin = new Thickness(8, 4, 4, 4) };
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        header.Children.Add(new TextBlock
+        {
+            Text = "Сети Wi-Fi",
+            Foreground = Brushes.White,
+            FontSize = 12,
+            FontWeight = FontWeights.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center
+        });
+
+        var refreshBtn = new Button
+        {
+            Style = (Style)FindResource("IconButton"),
+            Content = "\uE72C",
+            FontSize = 11,
+            Width = 24,
+            Height = 24,
+            Margin = new Thickness(0),
+            Focusable = false,
+            ToolTip = "Обновить список сетей"
+        };
+        Grid.SetColumn(refreshBtn, 1);
+        header.Children.Add(refreshBtn);
+
+        var systemWifiBtn = new Button
+        {
+            Style = (Style)FindResource("IconButton"),
+            Content = "\uE8A7",
+            FontSize = 11,
+            Width = 24,
+            Height = 24,
+            Margin = new Thickness(2, 0, 0, 0),
+            Focusable = false,
+            ToolTip = "Системный список Wi-Fi Windows"
+        };
+        Grid.SetColumn(systemWifiBtn, 2);
+        header.Children.Add(systemWifiBtn);
+
+        var root = new StackPanel();
+        root.Children.Add(header);
+        root.Children.Add(scroll);
+        root.Children.Add(passwordPanel);
+        root.Children.Add(statusText);
+
+        var popup = new Popup
+        {
+            PlacementTarget = ControlNetTile,
+            Placement = PlacementMode.Bottom,
+            HorizontalOffset = ControlNetTile.ActualWidth - WifiMenuWidth,
+            VerticalOffset = 6,
+            AllowsTransparency = true,
+            StaysOpen = false,
+            PopupAnimation = PopupAnimation.Fade,
+            Child = new Border
+            {
+                Width = WifiMenuWidth,
+                Background = new SolidColorBrush(Color.FromRgb(0x1C, 0x1C, 0x1E)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(0x22, 0xFF, 0xFF, 0xFF)),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(14),
+                Padding = new Thickness(5),
+                Margin = new Thickness(0, 0, 8, 8),
+                Effect = new System.Windows.Media.Effects.DropShadowEffect
+                {
+                    BlurRadius = 16, ShadowDepth = 3, Opacity = 0.5, Color = Colors.Black
+                },
+                Child = root
+            }
+        };
+
+        void SetStatus(string? msg)
+        {
+            statusText.Text = msg ?? "";
+            statusText.Visibility = string.IsNullOrWhiteSpace(msg) ? Visibility.Collapsed : Visibility.Visible;
+        }
+
+        async Task LoadNetworksAsync(bool triggerScan)
+        {
+            if (_cleanedUp || _wifiMenu != popup) return;
+
+            if (listPanel.Children.Count == 0)
+            {
+                listPanel.Children.Add(new TextBlock
+                {
+                    Text = "Поиск сетей…",
+                    Foreground = new SolidColorBrush(Color.FromArgb(0x88, 0xFF, 0xFF, 0xFF)),
+                    FontSize = 11.5,
+                    Margin = new Thickness(8, 6, 8, 6)
+                });
+            }
+
+            var (hasAdapter, networks) = await WlanService.GetNetworksAsync(triggerScan);
+            if (_cleanedUp || _wifiMenu != popup || !popup.IsOpen) return;
+
+            listPanel.Children.Clear();
+            if (!hasAdapter)
+            {
+                listPanel.Children.Add(new TextBlock
+                {
+                    Text = "Wi-Fi адаптер не найден",
+                    Foreground = new SolidColorBrush(Color.FromArgb(0x88, 0xFF, 0xFF, 0xFF)),
+                    FontSize = 11.5,
+                    Margin = new Thickness(8, 6, 8, 6)
+                });
+                return;
+            }
+
+            if (networks.Count == 0)
+            {
+                listPanel.Children.Add(new TextBlock
+                {
+                    Text = "Сети не найдены",
+                    Foreground = new SolidColorBrush(Color.FromArgb(0x88, 0xFF, 0xFF, 0xFF)),
+                    FontSize = 11.5,
+                    Margin = new Thickness(8, 6, 8, 6)
+                });
+                return;
+            }
+
+            foreach (var net in networks)
+                listPanel.Children.Add(BuildWifiMenuItem(net, () => _ = HandleNetworkClickAsync(net)));
+        }
+
+        async Task ConnectAndRefreshAsync(WifiNetworkItem net, string? password)
+        {
+            if (_wifiBusy) return;
+            _wifiBusy = true;
+            passwordPanel.Visibility = Visibility.Collapsed;
+            pendingNetwork = null;
+            SetStatus($"Подключение к {net.Ssid}…");
+
+            try
+            {
+                var (ok, error) = await WlanService.ConnectAsync(net, password);
+                if (_cleanedUp || _wifiMenu != popup) return;
+
+                if (!ok)
+                {
+                    SetStatus(error ?? "Не удалось подключиться.");
+                    return;
+                }
+
+                await Task.Delay(1200);
+                if (_cleanedUp || _wifiMenu != popup) return;
+
+                SetStatus(null);
+                await LoadNetworksAsync(triggerScan: false);
+                _ = RefreshControlsAsync(full: false);
+            }
+            finally
+            {
+                _wifiBusy = false;
+            }
+        }
+
+        async Task HandleNetworkClickAsync(WifiNetworkItem net)
+        {
+            if (_wifiBusy) return;
+
+            if (net.IsConnected)
+            {
+                _wifiBusy = true;
+                SetStatus($"Отключение от {net.Ssid}…");
+                try
+                {
+                    bool ok = await WlanService.DisconnectAsync();
+                    await Task.Delay(500);
+                    if (_cleanedUp || _wifiMenu != popup) return;
+
+                    SetStatus(ok ? null : "Не удалось отключиться.");
+                    await LoadNetworksAsync(triggerScan: false);
+                    _ = RefreshControlsAsync(full: false);
+                }
+                finally
+                {
+                    _wifiBusy = false;
+                }
+                return;
+            }
+
+            if (!net.IsSaved && net.IsSecured)
+            {
+                pendingNetwork = net;
+                passwordTitle.Text = $"Пароль для «{net.Ssid}»";
+                passwordBox.Clear();
+                passwordPanel.Visibility = Visibility.Visible;
+                SetStatus(null);
+                passwordBox.Focus();
+                return;
+            }
+
+            await ConnectAndRefreshAsync(net, null);
+        }
+
+        connectBtn.Click += (_, _) =>
+        {
+            if (pendingNetwork != null)
+                _ = ConnectAndRefreshAsync(pendingNetwork, passwordBox.Password);
+        };
+        cancelBtn.Click += (_, _) =>
+        {
+            pendingNetwork = null;
+            passwordPanel.Visibility = Visibility.Collapsed;
+        };
+        passwordBox.KeyDown += (_, args) =>
+        {
+            if (args.Key == Key.Enter && pendingNetwork != null)
+            {
+                args.Handled = true;
+                _ = ConnectAndRefreshAsync(pendingNetwork, passwordBox.Password);
+            }
+            else if (args.Key == Key.Escape)
+            {
+                args.Handled = true;
+                pendingNetwork = null;
+                passwordPanel.Visibility = Visibility.Collapsed;
+            }
+        };
+
+        refreshBtn.Click += (_, _) => _ = LoadNetworksAsync(triggerScan: true);
+        systemWifiBtn.Click += (_, _) =>
+        {
+            popup.IsOpen = false;
+            try
+            {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ms-availablenetworks:")
+                {
+                    UseShellExecute = true
+                });
+            }
+            catch { }
+        };
+
+        popup.Closed += (_, _) =>
+        {
+            if (ControlNetTile.IsMouseOver)
+                _wifiMenuClosedOnTileTick = Environment.TickCount64;
+            if (!Island.IsMouseOver && !ChatInput.IsKeyboardFocused) Collapse();
+        };
+
+        _wifiMenu = popup;
+        popup.IsOpen = true;
+        _ = LoadNetworksAsync(triggerScan: true);
+
+        // Через пару секунд после запуска скана подтягиваем найденные рядом сети
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(1800);
+            if (_cleanedUp) return;
+            await Dispatcher.InvokeAsync(() =>
+            {
+                if (!_cleanedUp && _wifiMenu == popup && popup.IsOpen && !_wifiBusy)
+                    _ = LoadNetworksAsync(triggerScan: false);
+            });
+        });
+    }
+
+    private FrameworkElement BuildWifiMenuItem(WifiNetworkItem net, Action onClick)
+    {
+        var hoverBrush = new SolidColorBrush(Color.FromArgb(0x1F, 0xFF, 0xFF, 0xFF));
+        var connectedBrush = new SolidColorBrush(Color.FromArgb(0x33, 0x0A, 0x84, 0xFF));
+
+        var row = new Grid();
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var icon = new TextBlock
+        {
+            Text = GetWifiSignalGlyph(net.SignalQuality),
+            FontFamily = new FontFamily("Segoe MDL2 Assets"),
+            FontSize = 14,
+            Foreground = net.IsConnected
+                ? new SolidColorBrush(Color.FromRgb(0x64, 0xD2, 0xFF))
+                : net.SignalQuality.HasValue
+                    ? Brushes.White
+                    : new SolidColorBrush(Color.FromArgb(0x88, 0xFF, 0xFF, 0xFF)),
+            Width = 18,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        row.Children.Add(icon);
+
+        string subtitle = net.IsConnected
+            ? (net.SignalQuality is int cs ? $"Подключено · {cs}%" : "Подключено")
+            : net.SignalQuality is int s
+                ? (net.IsSaved ? $"Сохранённая · {s}%" : $"{s}% · {(net.IsSecured ? "Защищена" : "Открытая")}")
+                : "Сохранённая сеть";
+
+        var texts = new StackPanel { Margin = new Thickness(8, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center };
+        texts.Children.Add(new TextBlock
+        {
+            Text = net.Ssid,
+            Foreground = Brushes.White,
+            FontSize = 11.5,
+            FontWeight = FontWeights.SemiBold,
+            TextTrimming = TextTrimming.CharacterEllipsis
+        });
+        texts.Children.Add(new TextBlock
+        {
+            Text = subtitle,
+            Foreground = net.IsConnected
+                ? new SolidColorBrush(Color.FromRgb(0x64, 0xD2, 0xFF))
+                : new SolidColorBrush(Color.FromArgb(0x88, 0xFF, 0xFF, 0xFF)),
+            FontSize = 10,
+            TextTrimming = TextTrimming.CharacterEllipsis
+        });
+        Grid.SetColumn(texts, 1);
+        row.Children.Add(texts);
+
+        if (net.IsConnected || (net.IsSecured && !net.IsSaved))
+        {
+            var badge = new TextBlock
+            {
+                Text = net.IsConnected ? "\uE73E" : "\uE72E",
+                FontFamily = new FontFamily("Segoe MDL2 Assets"),
+                FontSize = 11,
+                Foreground = net.IsConnected
+                    ? new SolidColorBrush(Color.FromRgb(0x64, 0xD2, 0xFF))
+                    : new SolidColorBrush(Color.FromArgb(0x88, 0xFF, 0xFF, 0xFF)),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 2, 0)
+            };
+            Grid.SetColumn(badge, 2);
+            row.Children.Add(badge);
+        }
+
+        var item = new Border
+        {
+            Child = row,
+            Padding = new Thickness(8, 6, 8, 6),
+            CornerRadius = new CornerRadius(10),
+            Background = net.IsConnected ? connectedBrush : Brushes.Transparent,
+            Cursor = Cursors.Hand
+        };
+        item.MouseEnter += (_, _) => item.Background = hoverBrush;
+        item.MouseLeave += (_, _) => item.Background = net.IsConnected ? connectedBrush : Brushes.Transparent;
+        item.MouseLeftButtonUp += (_, _) => onClick();
+        return item;
+    }
+
+    private static string GetWifiSignalGlyph(int? quality) => quality switch
+    {
+        null => "\uE701",
+        >= 75 => "\uE701",
+        >= 50 => "\uE874",
+        >= 25 => "\uE873",
+        _ => "\uE872"
+    };
+
+    private static Button CreateSmallMenuButton(string text, bool isPrimary)
+    {
+        var btn = new Button
+        {
+            Content = text,
+            Foreground = Brushes.White,
+            FontSize = 11,
+            Cursor = Cursors.Hand,
+            Focusable = false
+        };
+        var normalBg = isPrimary
+            ? new SolidColorBrush(Color.FromRgb(0x0A, 0x84, 0xFF))
+            : new SolidColorBrush(Color.FromArgb(0x22, 0xFF, 0xFF, 0xFF));
+
+        var border = new FrameworkElementFactory(typeof(Border));
+        border.SetValue(Border.BackgroundProperty, normalBg);
+        border.SetValue(Border.CornerRadiusProperty, new CornerRadius(8));
+        border.SetValue(Border.PaddingProperty, new Thickness(10, 4, 10, 4));
+        var presenter = new FrameworkElementFactory(typeof(ContentPresenter));
+        presenter.SetValue(HorizontalAlignmentProperty, HorizontalAlignment.Center);
+        presenter.SetValue(VerticalAlignmentProperty, VerticalAlignment.Center);
+        border.AppendChild(presenter);
+
+        btn.Template = new ControlTemplate(typeof(Button)) { VisualTree = border };
+        return btn;
     }
 
     // Плитка ночного света: тёплый оранжевый фон, когда включён

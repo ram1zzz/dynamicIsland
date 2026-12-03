@@ -9,6 +9,9 @@ public class AppSettings
 {
     // Прятать системный индикатор громкости Windows (флажок в трее)
     public bool HideSystemVolumeOsd { get; set; } = true;
+
+    // Прятать островок, когда видео, игра или презентация открыты на весь экран
+    public bool HideInFullscreen { get; set; } = true;
 }
 
 // Загружает и сохраняет настройки в %AppData%\DynamicIsland\settings.json

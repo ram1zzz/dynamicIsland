@@ -22,6 +22,7 @@ public partial class MainWindow : Window
 
     private readonly AppSettings _settings = SettingsService.Load();
     private bool _cleanedUp; // ресурсы уже освобождены (защита от повторного выхода)
+    private bool _fullscreen; // на этом мониторе открыто полноэкранное окно — островок спрятан
 
     private readonly MediaService _media = new();
     private readonly AudioService _audio = new();
@@ -92,7 +93,11 @@ public partial class MainWindow : Window
             SetMusicLive(false);
         };
 
-        _clockTimer.Tick += (_, _) => RefreshCompactIdle();
+        _clockTimer.Tick += (_, _) =>
+        {
+            RefreshCompactIdle();
+            UpdateFullscreen();
+        };
         RefreshCompactIdle(forceBattery: true);
         _clockTimer.Start();
 
@@ -242,6 +247,7 @@ public partial class MainWindow : Window
 
         FadeTo(ExpandedPanel, 0);
         ShowCompact();
+        ApplyIslandVisibility(); // если за это время открылся полноэкранный режим — прячемся
     }
 
     // ---------- Свёрнутый вид: надпись или музыка ----------
@@ -367,7 +373,8 @@ public partial class MainWindow : Window
     // Анимация нужна, только если полоски видны и музыка играет — иначе не тратим ресурсы
     private void UpdateEqualizer()
     {
-        bool run = _musicLive && _musicPlaying && IsCompactShown && Visibility == Visibility.Visible;
+        bool run = _musicLive && _musicPlaying && IsCompactShown && !_fullscreen &&
+                   Visibility == Visibility.Visible;
         if (run == _eqRunning) return;
         _eqRunning = run;
 
@@ -833,6 +840,7 @@ public partial class MainWindow : Window
     private void ShowWifiToast(string? name)
     {
         if (_isHovered) return;
+        if (_fullscreen) return; // смена сети не повод отвлекать от фильма или игры
 
         if (name != null)
         {
@@ -867,6 +875,7 @@ public partial class MainWindow : Window
             HideCompact();
         }
 
+        ApplyIslandVisibility(); // в полноэкранном режиме островок появляется только ради всплывашки
         AnimateSize(width, 44);
 
         // Каждое новое событие заново запускает отсчёт перед сворачиванием
@@ -885,6 +894,32 @@ public partial class MainWindow : Window
         _activeToast = null;
 
         ShowCompact();
+        ApplyIslandVisibility(); // в полноэкранном режиме снова прячемся
+    }
+
+    // ---------- Полноэкранный режим ----------
+
+    // Вызывается раз в секунду: проверяем, не открыто ли что-то на весь экран
+    private void UpdateFullscreen()
+    {
+        bool fullscreen = _settings.HideInFullscreen && Visibility == Visibility.Visible &&
+                          FullscreenDetector.IsForegroundFullscreen(new WindowInteropHelper(this).Handle);
+        if (fullscreen == _fullscreen) return;
+
+        _fullscreen = fullscreen;
+        ApplyIslandVisibility();
+        UpdateEqualizer();
+    }
+
+    // Островок виден, если нет полноэкранного окна, или сейчас показывается всплывашка,
+    // или он раскрыт (например, идёт ввод в чате)
+    private void ApplyIslandVisibility()
+    {
+        bool visible = !_fullscreen || _toastVisible || _isHovered;
+
+        Island.IsHitTestVisible = visible; // невидимый островок не должен раскрываться от мыши
+        Island.BeginAnimation(OpacityProperty,
+            new DoubleAnimation(visible ? 1 : 0, TimeSpan.FromMilliseconds(visible ? 150 : 300)));
     }
 
     // ---------- Перехват клавиш громкости ----------
@@ -1112,6 +1147,18 @@ public partial class MainWindow : Window
             autoStartItem.Checked = AutoStartService.IsEnabled; // показываем, что получилось на самом деле
         };
 
+        var fullscreenItem = new Forms.ToolStripMenuItem("Скрывать в полноэкранном режиме")
+        {
+            Checked = _settings.HideInFullscreen,
+            CheckOnClick = true
+        };
+        fullscreenItem.CheckedChanged += (_, _) =>
+        {
+            _settings.HideInFullscreen = fullscreenItem.Checked;
+            SettingsService.Save(_settings);
+            UpdateFullscreen();
+        };
+
         var menu = new Forms.ContextMenuStrip();
         menu.Opening += (_, _) => autoStartItem.Checked = AutoStartService.IsEnabled;
         menu.Items.Add("Показать / скрыть", null, (_, _) => ToggleVisible());
@@ -1122,6 +1169,7 @@ public partial class MainWindow : Window
         });
         menu.Items.Add(_osdMenuItem);
         menu.Items.Add(autoStartItem);
+        menu.Items.Add(fullscreenItem);
         menu.Items.Add(new Forms.ToolStripSeparator());
         menu.Items.Add("Выход", null, (_, _) => ExitApp());
 

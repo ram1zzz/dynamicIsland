@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
@@ -26,6 +27,9 @@ public partial class MainWindow : Window
     private readonly AudioService _audio = new();
     private readonly BrightnessService _brightness = new();
     private readonly WifiService _wifi = new();
+    private readonly DevicesService _devices = new();
+    private bool _devicesRefreshing;
+    private int _devicesTick; // заряд устройств меняется медленно: обновляем раз в 15 секунд
     private readonly ChatService _chat = new();
     private readonly VolumeKeyInterceptor _keys = new();
 
@@ -115,6 +119,7 @@ public partial class MainWindow : Window
             else if (_pageIndex == 1)
             {
                 RefreshBattery();
+                if (++_devicesTick >= 15) await RefreshDevicesAsync();
             }
         };
 
@@ -135,6 +140,12 @@ public partial class MainWindow : Window
         _wifi.WifiChanged += name =>
             Dispatcher.InvokeAsync(() => ShowWifiToast(name));
 
+        // Устройство подключилось/отключилось: если страница устройств на экране, обновляем её
+        _devices.Changed += () => Dispatcher.InvokeAsync(() =>
+        {
+            if (_isHovered && _pageIndex == 1) _ = RefreshDevicesAsync();
+        });
+
         CreateTrayIcon();
     }
 
@@ -149,6 +160,7 @@ public partial class MainWindow : Window
         CompactVolumeIcon.Text = GetVolumeIcon(_audio.GetMasterVolume(), _audio.IsMasterMuted());
         _brightness.Start();
         _wifi.Start();
+        _devices.Start();
 
         // Перехват клавиш громкости: шаг 2%, как в Windows
         _keys.Attach(new WindowInteropHelper(this).Handle);
@@ -207,6 +219,7 @@ public partial class MainWindow : Window
         // При раскрытии один раз обновляем всё сразу
         RefreshSpotifyVolume();
         RefreshBattery();
+        if (_pageIndex == 1) _ = RefreshDevicesAsync();
         await RefreshMediaAsync();
 
         if (_isHovered) _timer.Start(); // курсор мог уйти, пока мы ждали
@@ -503,6 +516,7 @@ public partial class MainWindow : Window
         else if (newIndex == 1)
         {
             RefreshBattery();
+            _ = RefreshDevicesAsync();
         }
     }
 
@@ -608,6 +622,144 @@ public partial class MainWindow : Window
 
     // ---------- Батарея ----------
 
+    // «20 мин», «2 ч», «2 ч 15 мин» — без лишних нулей
+    private static string FormatRemaining(TimeSpan left)
+    {
+        int hours = (int)left.TotalHours;
+        int minutes = left.Minutes;
+
+        if (hours == 0) return $"{minutes} мин";
+        if (minutes == 0) return $"{hours} ч";
+        return $"{hours} ч {minutes} мин";
+    }
+
+    // ---------- Bluetooth-устройства ----------
+
+    private const int MaxDeviceRows = 3; // больше в 120 пикселей не помещается
+
+    private async Task RefreshDevicesAsync()
+    {
+        if (_devicesRefreshing) return;
+        _devicesRefreshing = true;
+        _devicesTick = 0;
+
+        try
+        {
+            var devices = await _devices.GetConnectedAsync();
+
+            DevicesList.Children.Clear();
+            DevicesPlaceholder.Visibility = devices.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            DevicesPlaceholder.Text = "Нет подключённых";
+
+            int shown = devices.Count > MaxDeviceRows ? MaxDeviceRows - 1 : devices.Count;
+            for (int i = 0; i < shown; i++)
+                DevicesList.Children.Add(BuildDeviceRow(devices[i]));
+
+            // Не влезли все — последней строкой пишем, сколько ещё
+            if (devices.Count > shown)
+            {
+                DevicesList.Children.Add(new TextBlock
+                {
+                    Text = $"и ещё {devices.Count - shown}",
+                    Foreground = new SolidColorBrush(Color.FromArgb(0x88, 0xFF, 0xFF, 0xFF)),
+                    FontSize = 11,
+                    Margin = new Thickness(22, 2, 0, 0)
+                });
+            }
+        }
+        catch
+        {
+            DevicesPlaceholder.Text = "Нет данных";
+            DevicesPlaceholder.Visibility = Visibility.Visible;
+        }
+        finally
+        {
+            _devicesRefreshing = false;
+        }
+    }
+
+    // Строка: значок | имя | процент и мини-батарея
+    private static FrameworkElement BuildDeviceRow(BtDevice device)
+    {
+        var row = new Grid { Height = 22 };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var icon = new TextBlock
+        {
+            Text = device.Icon,
+            FontFamily = new FontFamily("Segoe MDL2 Assets"),
+            FontSize = 13,
+            Foreground = Brushes.White,
+            Width = 16,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+
+        var name = new TextBlock
+        {
+            Text = device.Name,
+            FontSize = 12,
+            Foreground = Brushes.White,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            Margin = new Thickness(6, 0, 8, 0),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        Grid.SetColumn(name, 1);
+
+        var battery = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        Grid.SetColumn(battery, 2);
+
+        if (device.Battery is int percent)
+        {
+            bool low = percent <= 15;
+
+            battery.Children.Add(new TextBlock
+            {
+                Text = $"{percent}%",
+                FontSize = 11,
+                Foreground = low ? LowBrush : new SolidColorBrush(Color.FromArgb(0xCC, 0xFF, 0xFF, 0xFF)),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 5, 0)
+            });
+
+            // Мини-батарея как в свёрнутом виде: внутренняя ширина 13 пикселей
+            battery.Children.Add(new Border
+            {
+                Width = 18,
+                Height = 9,
+                CornerRadius = new CornerRadius(3),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(0xBB, 0xFF, 0xFF, 0xFF)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(1.5),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new Border
+                {
+                    Width = Math.Max(1.5, 13 * percent / 100.0),
+                    CornerRadius = new CornerRadius(1),
+                    HorizontalAlignment = HorizontalAlignment.Left,
+                    Background = low ? LowBrush : Brushes.White
+                }
+            });
+        }
+        else
+        {
+            // Устройство не сообщает заряд (так бывает у некоторых мышей и колонок)
+            battery.Children.Add(new TextBlock
+            {
+                Text = "—",
+                FontSize = 11,
+                Foreground = new SolidColorBrush(Color.FromArgb(0x66, 0xFF, 0xFF, 0xFF)),
+                VerticalAlignment = VerticalAlignment.Center
+            });
+        }
+
+        row.Children.Add(icon);
+        row.Children.Add(name);
+        row.Children.Add(battery);
+        return row;
+    }
+
     private void RefreshBattery()
     {
         var info = BatteryService.Read();
@@ -622,7 +774,7 @@ public partial class MainWindow : Window
         else if (info.IsPluggedIn)
             status = "Подключено к сети";
         else if (info.Remaining is TimeSpan left)
-            status = $"Осталось {(int)left.TotalHours} ч {left.Minutes} мин";
+            status = "Осталось " + FormatRemaining(left);
         else
             status = "Работает от батареи";
         BatteryStatusText.Text = status;
@@ -1031,6 +1183,7 @@ public partial class MainWindow : Window
 
         _chat.Dispose();
         _wifi.Dispose();
+        _devices.Dispose();
         _brightness.Dispose();
         _audio.Dispose();
         // Приложение завершится само: окно было последним

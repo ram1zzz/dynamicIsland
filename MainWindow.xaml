@@ -304,11 +304,14 @@
                             </StackPanel>
                         </StackPanel>
 
-                        <!-- Справа: подключённые устройства (появятся на следующем шаге) -->
-                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="12,0,20,0">
-                            <TextBlock Text="Устройства" Foreground="#AAFFFFFF" FontSize="12"/>
-                            <TextBlock x:Name="DevicesPlaceholder" Text="Нет данных"
-                                       Foreground="#66FFFFFF" FontSize="12" Margin="0,4,0,0"/>
+                        <!-- Справа: подключённые Bluetooth-устройства и их заряд -->
+                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="4,0,24,0">
+                            <TextBlock Text="Устройства" Foreground="#AAFFFFFF" FontSize="12"
+                                       Margin="0,0,0,4"/>
+                            <TextBlock x:Name="DevicesPlaceholder" Text="Загрузка…"
+                                       Foreground="#66FFFFFF" FontSize="12"/>
+                            <!-- Строки устройств создаются кодом -->
+                            <StackPanel x:Name="DevicesList"/>
                         </StackPanel>
                     </Grid>
                 </Grid>

@@ -59,6 +59,33 @@ public class WifiService : IDisposable
         }
     }
 
+    // Состояние интернета для вкладки «Управление»: значок, название сети, статус
+    public static (string Icon, string Name, string Status) GetInternetStatus()
+    {
+        try
+        {
+            var profile = NetworkInformation.GetInternetConnectionProfile();
+            if (profile == null) return ("", "Нет подключения", "Сеть не найдена");
+
+            string status = profile.GetNetworkConnectivityLevel() switch
+            {
+                NetworkConnectivityLevel.InternetAccess => "Интернет есть",
+                NetworkConnectivityLevel.ConstrainedInternetAccess => "Ограниченный доступ",
+                _ => "Без интернета"
+            };
+
+            if (profile.IsWlanConnectionProfile)
+                return ("", ReadWifiName() ?? profile.ProfileName, status);
+            if (profile.IsWwanConnectionProfile)
+                return ("", profile.ProfileName, status);
+            return ("", "Ethernet", status);
+        }
+        catch
+        {
+            return ("", "Нет данных", "");
+        }
+    }
+
     // Возвращает имя подключённой Wi-Fi сети или null, если Wi-Fi не подключён
     private static string? ReadWifiName()
     {

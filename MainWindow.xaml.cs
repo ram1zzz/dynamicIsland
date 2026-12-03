@@ -76,7 +76,8 @@ public partial class MainWindow : Window
     // Часы и заряд в спокойном виде. Тик раз в секунду дешёвый: текст меняется, только когда нужно
     private readonly DispatcherTimer _clockTimer = new() { Interval = TimeSpan.FromSeconds(1) };
     private int _batteryTick;   // заряд читаем не каждую секунду, а раз в 10 тиков
-    private bool? _lastPluggedIn; // было ли подключено к сети при прошлой проверке (null = ещё не проверяли)
+    private bool? _lastPluggedIn;
+    private int _controlsTick;    // вкладка «Управление»: интернет обновляем раз в 3 секунды // было ли подключено к сети при прошлой проверке (null = ещё не проверяли)
 
     // Цвета заполнения батареи
     private static readonly Brush ChargingBrush = new SolidColorBrush(Color.FromRgb(0x34, 0xC7, 0x59)); // зелёный
@@ -115,6 +116,20 @@ public partial class MainWindow : Window
         _pages.Add(SpotifyPage);
         _pages.Add(BatteryPage);
         _pages.Add(ChatPage);
+        _pages.Add(ControlsPage);
+
+        // Ползунки вкладки «Управление»
+        AttachSlider(ControlVolumeHit, ControlVolumeBar, v =>
+        {
+            _audio.SetMasterVolume((float)v);
+            ControlVolumeText.Text = ((int)Math.Round(v * 100)).ToString();
+        });
+        AttachSlider(ControlBrightnessHit, ControlBrightnessBar, v =>
+        {
+            int percent = (int)Math.Round(v * 100);
+            BrightnessService.SetLevel(percent);
+            ControlBrightnessText.Text = percent.ToString();
+        });
         BuildDots();
 
         // Раз в секунду обновляем только ту страницу, которая сейчас на экране
@@ -132,6 +147,10 @@ public partial class MainWindow : Window
             {
                 RefreshBattery();
                 if (++_devicesTick >= 15) await RefreshDevicesAsync();
+            }
+            else if (_pageIndex == 3 && ++_controlsTick >= 3)
+            {
+                RefreshControls(full: false);
             }
         };
 
@@ -550,6 +569,10 @@ public partial class MainWindow : Window
             RefreshBattery();
             _ = RefreshDevicesAsync();
         }
+        else if (newIndex == 3)
+        {
+            RefreshControls(full: true);
+        }
     }
 
     // Сдвиг по вертикали + изменение прозрачности
@@ -842,6 +865,97 @@ public partial class MainWindow : Window
         }
     }
 
+    // ---------- Вкладка «Управление» ----------
+
+    // full: ещё и яркость с ночным светом (их читать дольше, поэтому только при открытии вкладки)
+    private void RefreshControls(bool full)
+    {
+        _controlsTick = 0;
+
+        UpdateControlVolume(_audio.GetMasterVolume(), _audio.IsMasterMuted());
+
+        var (icon, name, status) = WifiService.GetInternetStatus();
+        ControlNetIcon.Text = icon;
+        ControlNetName.Text = name;
+        ControlNetStatus.Text = status;
+
+        if (!full) return;
+
+        // Яркость: на ПК и внешних мониторах Windows её не даёт — показываем блёклый ползунок
+        int? brightness = BrightnessService.GetLevel();
+        ControlBrightnessRow.Opacity = brightness == null ? 0.35 : 1;
+        ControlBrightnessHit.IsHitTestVisible = brightness != null;
+        ControlBrightnessBar.Value = (brightness ?? 0) / 100.0;
+        ControlBrightnessText.Text = brightness?.ToString() ?? "—";
+
+        UpdateNightLightTile(NightLightService.IsEnabled());
+    }
+
+    private void UpdateControlVolume(float volume, bool muted)
+    {
+        if (ControlVolumeHit.IsMouseCaptured) return; // ползунок сейчас тянут — не мешаем
+        ControlVolumeBar.Value = muted ? 0 : volume;
+        ControlVolumeText.Text = muted ? "0" : ((int)Math.Round(volume * 100)).ToString();
+        ControlMuteButton.Content = GetVolumeIcon(volume, muted);
+    }
+
+    private void ControlMute_Click(object sender, RoutedEventArgs e) => _audio.ToggleMasterMute();
+
+    // Общий ползунок: полоса + невидимая зона нажатия; можно щёлкнуть или тянуть
+    private static void AttachSlider(Grid hit, ProgressBar bar, Action<double> onChange)
+    {
+        void Apply(MouseEventArgs e)
+        {
+            double ratio = Math.Clamp(e.GetPosition(hit).X / hit.ActualWidth, 0, 1);
+            bar.Value = ratio;
+            onChange(ratio);
+        }
+
+        hit.MouseLeftButtonDown += (_, e) => { hit.CaptureMouse(); Apply(e); };
+        hit.MouseMove += (_, e) => { if (hit.IsMouseCaptured) Apply(e); };
+        hit.MouseLeftButtonUp += (_, _) => hit.ReleaseMouseCapture();
+    }
+
+    // Плитка ночного света: тёплый оранжевый фон, когда включён
+    private void UpdateNightLightTile(bool? enabled)
+    {
+        NightLightTile.Background = enabled == true
+            ? new SolidColorBrush(Color.FromArgb(0xCC, 0xFF, 0x9F, 0x0A))
+            : new SolidColorBrush(Color.FromArgb(0x1A, 0xFF, 0xFF, 0xFF));
+        NightLightStatus.Text = enabled switch
+        {
+            true => "Вкл.",
+            false => "Выкл.",
+            null => "Открыть настройки"
+        };
+    }
+
+    private async void NightLight_Click(object sender, MouseButtonEventArgs e)
+    {
+        bool? before = NightLightService.IsEnabled();
+        byte[]? original = before == null ? null : NightLightService.TryToggle();
+
+        if (original != null)
+        {
+            UpdateNightLightTile(!before); // сразу показываем новое состояние
+
+            // Проверяем, что Windows приняла изменение; иначе откатываем и открываем настройки
+            await Task.Delay(1500);
+            if (NightLightService.IsEnabled() == !before) return;
+            NightLightService.Write(original);
+        }
+
+        UpdateNightLightTile(NightLightService.IsEnabled());
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ms-settings:nightlight")
+            {
+                UseShellExecute = true
+            });
+        }
+        catch { }
+    }
+
     // ---------- Батарея ----------
 
     // «20 мин», «2 ч», «2 ч 15 мин» — без лишних нулей
@@ -1017,6 +1131,7 @@ public partial class MainWindow : Window
         string icon = GetVolumeIcon(volume, muted);
 
         CompactVolumeIcon.Text = icon; // значок в спокойном виде тоже обновляем
+        UpdateControlVolume(volume, muted);
         ShowToast(icon, shown, (int)Math.Round(shown * 100));
     }
 

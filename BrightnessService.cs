@@ -45,6 +45,57 @@ public class BrightnessService : IDisposable
         }
     }
 
+    // Текущая яркость встроенного экрана (0..100) или null, если её нельзя менять (ПК, внешний монитор)
+    public static int? GetLevel()
+    {
+        try
+        {
+            using var searcher = new ManagementObjectSearcher(@"root\wmi", "SELECT CurrentBrightness FROM WmiMonitorBrightness");
+            foreach (ManagementObject obj in searcher.Get())
+                using (obj) return Convert.ToInt32(obj["CurrentBrightness"]);
+        }
+        catch { }
+        return null;
+    }
+
+    // Установка яркости — медленный вызов WMI, поэтому делаем в фоне,
+    // а при быстром перетаскивании ползунка применяем только последнее значение
+    private static readonly object SetLock = new();
+    private static int? _pendingLevel;
+    private static bool _setting;
+
+    public static void SetLevel(int percent)
+    {
+        lock (SetLock)
+        {
+            _pendingLevel = Math.Clamp(percent, 0, 100);
+            if (_setting) return;
+            _setting = true;
+        }
+
+        System.Threading.Tasks.Task.Run(() =>
+        {
+            while (true)
+            {
+                int level;
+                lock (SetLock)
+                {
+                    if (_pendingLevel is not int next) { _setting = false; return; }
+                    level = next;
+                    _pendingLevel = null;
+                }
+
+                try
+                {
+                    using var searcher = new ManagementObjectSearcher(@"root\wmi", "SELECT * FROM WmiMonitorBrightnessMethods");
+                    foreach (ManagementObject obj in searcher.Get())
+                        using (obj) obj.InvokeMethod("WmiSetBrightness", new object[] { (uint)1, (byte)level });
+                }
+                catch { }
+            }
+        });
+    }
+
     public void Dispose()
     {
         if (_watcher == null) return;

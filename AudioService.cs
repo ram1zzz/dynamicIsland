@@ -100,6 +100,18 @@ public class AudioService : IDisposable, IMMNotificationClient
         catch { }
     }
 
+    public void SetMasterVolume(float level)
+    {
+        try
+        {
+            var volume = GetEndpointVolume();
+            if (volume == null) return;
+            if (volume.Mute && level > 0) volume.Mute = false;
+            volume.MasterVolumeLevelScalar = Math.Clamp(level, 0f, 1f);
+        }
+        catch { }
+    }
+
     public void ToggleMasterMute()
     {
         try

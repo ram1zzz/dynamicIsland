@@ -644,7 +644,17 @@ public partial class MainWindow : Window
         };
         _osdMenuItem.CheckedChanged += OsdMenuItem_CheckedChanged;
 
+        // Автозапуск: состояние берём из реестра, а не из settings.json,
+        // чтобы галочка была верной и после изменений в Диспетчере задач
+        var autoStartItem = new Forms.ToolStripMenuItem("Запускать вместе с Windows");
+        autoStartItem.Click += (_, _) =>
+        {
+            AutoStartService.SetEnabled(!autoStartItem.Checked);
+            autoStartItem.Checked = AutoStartService.IsEnabled; // показываем, что получилось на самом деле
+        };
+
         var menu = new Forms.ContextMenuStrip();
+        menu.Opening += (_, _) => autoStartItem.Checked = AutoStartService.IsEnabled;
         menu.Items.Add("Показать / скрыть", null, (_, _) => ToggleVisible());
         menu.Items.Add("Новый диалог с Claude", null, (_, _) =>
         {
@@ -652,6 +662,8 @@ public partial class MainWindow : Window
             ChatAnswer.Text = "Спросите что-нибудь…";
         });
         menu.Items.Add(_osdMenuItem);
+        menu.Items.Add(autoStartItem);
+        menu.Items.Add(new Forms.ToolStripSeparator());
         menu.Items.Add("Выход", null, (_, _) => ExitApp());
 
         _tray = new Forms.NotifyIcon

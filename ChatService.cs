@@ -1,18 +1,34 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Net.Http;
 using System.Text;
-using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
+using Anthropic;
+using Anthropic.Exceptions;
+using Anthropic.Models.Beta;
+using Anthropic.Models.Beta.Messages;
 
 namespace DynamicIsland;
 
+// Модель, которую можно выбрать в чате
+public record ChatModel(
+    string Id,              // идентификатор для API
+    string Title,           // название в меню
+    string Hint,            // короткое пояснение
+    bool SupportsFallback); // есть ли у модели запасная на случай отказа
+
 public class ChatService : IDisposable
 {
-    // Модель можно сменить на другую, например "claude-sonnet-5-5"
-    private const string Model = "claude-haiku-5-5";
-    private const string Endpoint = "https://api.anthropic.com/v1/messages";
+    public static readonly ChatModel[] Models =
+    {
+        new("claude-haiku-5-5", "Haiku 5.5", "быстрая", false),
+        new("claude-sonnet-5-5", "Sonnet 5.5", "сбалансированная", true),
+        new("claude-opus-5-5", "Opus 5.5", "самая умная", true),
+    };
+
+    public const string DefaultModelId = "claude-haiku-5-5";
+
     private const int MaxHistoryMessages = 12; // чётное число: храним пары «вопрос + ответ»
 
     // Инструкция для модели: как отвечать
@@ -20,135 +36,157 @@ public class ChatService : IDisposable
         "Ты — Claude, ассистент в маленьком окошке на ноутбуке. " +
         "Отвечай коротко (1–4 предложения), на языке пользователя, без Markdown-разметки.";
 
-    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(60) };
-
-    // Ключ берём из переменной окружения: в коде его быть не должно
-    private readonly string? _apiKey = Environment.GetEnvironmentVariable("ANTHROPIC_API_KEY");
+    // Клиент сам находит ключ: переменная ANTHROPIC_API_KEY или вход через «ant auth login»
+    private AnthropicClient? _client;
 
     // История переписки: роль ("user" / "assistant") и текст
-    private readonly List<(string Role, string Text)> _history = new();
+    private List<(string Role, string Text)> _history = new();
 
-    public bool HasKey => !string.IsNullOrWhiteSpace(_apiKey);
+    private CancellationTokenSource? _current; // идущий сейчас ответ (чтобы его можно было прервать)
 
-    public void ResetConversation() => _history.Clear();
+    public string ModelId { get; set; } = DefaultModelId;
 
-    // Отправить вопрос. Возвращает (получилось ли, текст ответа или сообщение об ошибке)
-    public async Task<(bool Ok, string Text)> AskAsync(string userText)
+    public static ChatModel FindModel(string id) =>
+        Models.FirstOrDefault(m => m.Id == id) ?? Models[0];
+
+    // Новый диалог: прерываем текущий ответ и забываем историю
+    public void ResetConversation()
     {
-        _history.Add(("user", userText));
+        _current?.Cancel();
+        _current = null;  // отменили сами — это не тайм-аут
+        _history = new(); // идущий запрос (если есть) допишет в старый список, который уже не нужен
+    }
+
+    // Отправить вопрос и получать ответ по кусочкам.
+    // onText вызывается с полным текстом ответа на текущий момент (в потоке интерфейса).
+    // Возвращает (получилось ли, итоговый текст или сообщение об ошибке)
+    public async Task<(bool Ok, string Text)> AskStreamingAsync(string userText, Action<string> onText)
+    {
+        _current?.Cancel();
+        using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        _current = cts;
+
+        var history = _history; // если во время ответа нажмут «Новый чат», историю не трогаем
+        history.Add(("user", userText));
+        int myGeneration = history.Count;
+
+        var model = FindModel(ModelId);
 
         try
         {
-            var request = new
+            _client ??= new AnthropicClient();
+
+            var parameters = new MessageCreateParams
             {
-                model = Model,
-                max_tokens = 400,
-                system = SystemPrompt,
-                messages = _history.Select(m => new { role = m.Role, content = m.Text }).ToList()
+                Model = model.Id,
+                MaxTokens = 16000,
+                System = SystemPrompt,
+                // Для коротких ответов в чате глубокое размышление не нужно: так быстрее и дешевле
+                OutputConfig = new BetaOutputConfig { Effort = Effort.Low },
+                Messages = history.Select(m => m.Role == "user"
+                    ? (BetaMessageParam)new BetaUserMessageParam { Content = m.Text }
+                    : new BetaAssistantMessageParam { Content = m.Text }).ToList(),
             };
 
-            using var message = new HttpRequestMessage(HttpMethod.Post, Endpoint)
+            // Если модель откажется отвечать по соображениям безопасности, API сам передаст
+            // вопрос запасной модели в том же запросе (у Haiku такой возможности нет)
+            if (model.SupportsFallback)
             {
-                Content = new StringContent(
-                    JsonSerializer.Serialize(request), Encoding.UTF8, "application/json")
-            };
-            message.Headers.Add("x-api-key", _apiKey);
-            message.Headers.Add("anthropic-version", "2023-06-01");
-
-            using var response = await _http.SendAsync(message);
-            string body = await response.Content.ReadAsStringAsync();
-
-            if (!response.IsSuccessStatusCode)
-            {
-                UndoLastQuestion();
-                return (false, DescribeError((int)response.StatusCode, body));
+                parameters = parameters with
+                {
+                    Betas = [AnthropicBeta.ServerSideFallback2026_07_01],
+                    Fallbacks = new Default(),
+                };
             }
 
-            string answer = ExtractText(body);
+            var text = new StringBuilder();
+            string? stopReason = null;
+
+            await foreach (var ev in _client.Beta.Messages.CreateStreaming(parameters, cts.Token))
+            {
+                if (ev.TryPickContentBlockStart(out var start) && start.ContentBlock.TryPickBetaFallback(out _))
+                {
+                    // Запасная модель начала отвечать заново: прежний кусок ответа больше не нужен
+                    text.Clear();
+                    onText("");
+                }
+                else if (ev.TryPickContentBlockDelta(out var delta) && delta.Delta.TryPickText(out var piece))
+                {
+                    text.Append(piece.Text);
+                    onText(text.ToString());
+                }
+                else if (ev.TryPickDelta(out var messageDelta) && messageDelta.Delta.StopReason is { } reason)
+                {
+                    stopReason = reason.Raw();
+                }
+            }
+
+            string answer = text.ToString().Trim();
+
+            if (stopReason == "refusal")
+            {
+                UndoLastQuestion(history, myGeneration);
+                return (false, "Claude не может ответить на этот вопрос.");
+            }
+
             if (answer.Length == 0)
             {
-                UndoLastQuestion();
+                UndoLastQuestion(history, myGeneration);
                 return (false, "Пустой ответ. Попробуйте ещё раз.");
             }
 
-            _history.Add(("assistant", answer));
+            history.Add(("assistant", answer));
 
             // Храним только последние сообщения (удаляем парами, чтобы история начиналась с вопроса)
-            while (_history.Count > MaxHistoryMessages)
-                _history.RemoveRange(0, 2);
+            while (history.Count > MaxHistoryMessages)
+                history.RemoveRange(0, 2);
 
             return (true, answer);
         }
-        catch (TaskCanceledException)
+        catch (OperationCanceledException)
         {
-            UndoLastQuestion();
-            return (false, "Время ожидания вышло. Попробуйте ещё раз.");
-        }
-        catch (HttpRequestException)
-        {
-            UndoLastQuestion();
-            return (false, "Нет связи с сервером. Проверьте интернет.");
+            UndoLastQuestion(history, myGeneration);
+            return (false, cts.IsCancellationRequested && _current != cts
+                ? ""                                          // прервали сами (новый вопрос или новый чат)
+                : "Время ожидания вышло. Попробуйте ещё раз.");
         }
         catch (Exception ex)
         {
-            UndoLastQuestion();
-            return (false, "Ошибка: " + ex.Message);
+            UndoLastQuestion(history, myGeneration);
+            return (false, DescribeError(ex));
+        }
+        finally
+        {
+            if (_current == cts) _current = null;
         }
     }
 
     // Если запрос не удался, убираем вопрос из истории, чтобы реплики по-прежнему чередовались
-    private void UndoLastQuestion()
+    private static void UndoLastQuestion(List<(string Role, string Text)> history, int generation)
     {
-        if (_history.Count > 0 && _history[^1].Role == "user")
-            _history.RemoveAt(_history.Count - 1);
+        if (history.Count == generation && history[^1].Role == "user")
+            history.RemoveAt(history.Count - 1);
     }
 
-    // Ответ приходит как список блоков; нам нужны текстовые
-    private static string ExtractText(string json)
+    // Понятное сообщение вместо «сырой» ошибки
+    private static string DescribeError(Exception ex) => ex switch
     {
-        using var doc = JsonDocument.Parse(json);
-        var sb = new StringBuilder();
+        AnthropicUnauthorizedException =>
+            "Неверный API-ключ. Проверьте ANTHROPIC_API_KEY или войдите: ant auth login.",
+        AnthropicForbiddenException => "У этого ключа нет доступа к выбранной модели.",
+        AnthropicRateLimitException => "Слишком много запросов. Подождите немного.",
+        Anthropic5xxException => "Сервер сейчас недоступен. Попробуйте позже.",
+        AnthropicApiException api => "Ошибка: " + api.Message,
+        System.Net.Http.HttpRequestException => "Нет связи с сервером. Проверьте интернет.",
+        _ when ex.Message.Contains("API key", StringComparison.OrdinalIgnoreCase) ||
+               ex.Message.Contains("credential", StringComparison.OrdinalIgnoreCase) =>
+            "Не найден ключ API. Задайте ANTHROPIC_API_KEY или войдите: ant auth login.",
+        _ => "Ошибка: " + ex.Message
+    };
 
-        foreach (var block in doc.RootElement.GetProperty("content").EnumerateArray())
-        {
-            if (block.TryGetProperty("type", out var type) && type.GetString() == "text" &&
-                block.TryGetProperty("text", out var text))
-            {
-                sb.Append(text.GetString());
-            }
-        }
-
-        return sb.ToString().Trim();
-    }
-
-    // Понятное сообщение вместо «сырой» ошибки сервера
-    private static string DescribeError(int status, string body)
+    public void Dispose()
     {
-        string details = "";
-
-        try
-        {
-            using var doc = JsonDocument.Parse(body);
-            if (doc.RootElement.TryGetProperty("error", out var error) &&
-                error.TryGetProperty("message", out var msg))
-            {
-                details = msg.GetString() ?? "";
-            }
-        }
-        catch
-        {
-            // тело ответа не похоже на JSON: оставляем пустым
-        }
-
-        return status switch
-        {
-            401 => "Неверный API-ключ. Проверьте переменную ANTHROPIC_API_KEY.",
-            403 => "У этого ключа нет доступа.",
-            429 => "Слишком много запросов. Подождите немного.",
-            >= 500 => "Сервер сейчас недоступен. Попробуйте позже.",
-            _ => $"Ошибка {status}: {details}"
-        };
+        _current?.Cancel();
+        _client?.Dispose();
     }
-
-    public void Dispose() => _http.Dispose();
 }

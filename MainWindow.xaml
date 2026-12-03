@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         Topmost="True" ShowInTaskbar="False" ResizeMode="NoResize"
-        ShowActivated="False" Width="400" Height="150">
+        ShowActivated="False" Width="400" Height="190">
 
     <Window.Resources>
         <!-- Стиль круглых кнопок-иконок без стандартной серой рамки -->
@@ -135,15 +135,16 @@
             </Grid>
 
             <!-- Раскрытый вид: страницы и точки-индикаторы -->
-            <Grid x:Name="ExpandedPanel" Width="380" Height="120"
+            <Grid x:Name="ExpandedPanel" Width="380"
                   HorizontalAlignment="Center" VerticalAlignment="Top"
                   Opacity="0" IsHitTestVisible="False">
 
-                <!-- Хост страниц: страницы лежат друг на друге, виден одна -->
-                <Grid x:Name="PagesHost" Height="120" VerticalAlignment="Top">
+                <!-- Хост страниц: страницы лежат друг на друге, видна одна.
+                     У каждой страницы своя высота, островок подстраивается под неё -->
+                <Grid x:Name="PagesHost" VerticalAlignment="Top">
 
                     <!-- ===== Страница 1: Spotify ===== -->
-                    <Grid x:Name="SpotifyPage">
+                    <Grid x:Name="SpotifyPage" Height="120" VerticalAlignment="Top">
                         <Grid.RenderTransform>
                             <TranslateTransform/>
                         </Grid.RenderTransform>
@@ -234,18 +235,71 @@
                         </Border>
                     </Grid>
 
-                    <!-- ===== Страница 3: Чат с Claude ===== -->
-                    <Grid x:Name="ChatPage" Opacity="0" IsHitTestVisible="False">
+                    <!-- ===== Страница 3: Чат с Claude (выше остальных: 160) ===== -->
+                    <Grid x:Name="ChatPage" Height="160" VerticalAlignment="Top"
+                          Opacity="0" IsHitTestVisible="False">
                         <Grid.RenderTransform>
                             <TranslateTransform/>
                         </Grid.RenderTransform>
                         <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
                             <RowDefinition Height="*"/>
                             <RowDefinition Height="Auto"/>
                         </Grid.RowDefinitions>
 
+                        <!-- Шапка: логотип, название, выбор модели, новый чат -->
+                        <Grid Grid.Row="0" Margin="18,10,22,0" Height="26">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+
+                            <!-- Логотип Claude (рисуется кодом) -->
+                            <Canvas x:Name="ClaudeLogo" Width="18" Height="18"
+                                    VerticalAlignment="Center"/>
+
+                            <TextBlock Grid.Column="1" Text="Claude" Foreground="White"
+                                       FontSize="13" FontWeight="SemiBold"
+                                       VerticalAlignment="Center" Margin="7,0,0,0"/>
+
+                            <!-- Выбор модели: «Haiku 5.5 ▾» -->
+                            <Button x:Name="ModelButton" Grid.Column="3" Focusable="False"
+                                    Cursor="Hand" Click="ModelButton_Click"
+                                    ToolTip="Выбрать модель">
+                                <Button.Template>
+                                    <ControlTemplate TargetType="Button">
+                                        <Border x:Name="bg" Background="#22FFFFFF" CornerRadius="11"
+                                                Height="22" Padding="10,0,8,0">
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <ContentPresenter TextElement.Foreground="White"
+                                                                  TextElement.FontSize="11"
+                                                                  VerticalAlignment="Center"/>
+                                                <TextBlock Text="&#xE70D;" FontFamily="Segoe MDL2 Assets"
+                                                           Foreground="#AAFFFFFF" FontSize="8"
+                                                           Margin="6,1,0,0" VerticalAlignment="Center"/>
+                                            </StackPanel>
+                                        </Border>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsMouseOver" Value="True">
+                                                <Setter TargetName="bg" Property="Background" Value="#33FFFFFF"/>
+                                            </Trigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </Button.Template>
+                            </Button>
+
+                            <!-- Новый чат -->
+                            <Button Grid.Column="4" Style="{StaticResource IconButton}"
+                                    Content="&#xE710;" FontSize="12" Width="26" Height="26"
+                                    Margin="6,0,0,0" Focusable="False"
+                                    ToolTip="Новый чат" Click="NewChat_Click"/>
+                        </Grid>
+
                         <!-- Ответ (прокручивается, если длинный) -->
-                        <ScrollViewer x:Name="ChatScroll" Grid.Row="0" Margin="20,10,22,4"
+                        <ScrollViewer x:Name="ChatScroll" Grid.Row="1" Margin="20,6,22,6"
                                       VerticalScrollBarVisibility="Hidden"
                                       PreviewMouseWheel="ChatScroll_PreviewMouseWheel">
                             <TextBlock x:Name="ChatAnswer" Text="Спросите что-нибудь…"
@@ -254,7 +308,7 @@
                         </ScrollViewer>
 
                         <!-- Строка ввода и кнопка отправки -->
-                        <Grid Grid.Row="1" Margin="16,0,22,12">
+                        <Grid Grid.Row="2" Margin="16,0,22,12">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
@@ -276,7 +330,8 @@
                     </Grid>
 
                     <!-- ===== Страница 2: Батарея и устройства ===== -->
-                    <Grid x:Name="BatteryPage" Opacity="0" IsHitTestVisible="False">
+                    <Grid x:Name="BatteryPage" Height="120" VerticalAlignment="Top"
+                          Opacity="0" IsHitTestVisible="False">
                         <Grid.RenderTransform>
                             <TranslateTransform/>
                         </Grid.RenderTransform>

@@ -41,6 +41,8 @@ public partial class MainWindow : Window
     private bool _isHovered;      // островок сейчас раскрыт (курсор на нём или идёт ввод в чате)
     private bool _toastVisible;   // сейчас показана какая-нибудь всплывашка
     private bool _chatBusy;       // ждём ответ от Claude
+    private int _chatRequestId;   // номер текущего вопроса: устаревшие ответы не должны затирать новый чат
+    private ContextMenu? _modelMenu; // меню выбора модели
     private FrameworkElement? _activeToast; // какая именно (громкость/яркость или Wi-Fi)
 
     // Страницы раскрытого островка
@@ -86,6 +88,10 @@ public partial class MainWindow : Window
         _emptyCompactCoverBrush = CompactCover.Background;
         Loaded += OnLoaded;
         BuildEqualizer();
+        BuildClaudeLogo();
+
+        _chat.ModelId = ChatService.FindModel(_settings.ChatModel).Id;
+        UpdateModelButton();
 
         _pauseTimer.Tick += (_, _) =>
         {
@@ -216,7 +222,7 @@ public partial class MainWindow : Window
         if (_activeToast != null) FadeTo(_activeToast, 0);
         _activeToast = null;
 
-        AnimateSize(380, 120);
+        AnimateSize(380, ExpandedHeight);
         HideCompact();
         FadeTo(ExpandedPanel, 1);
         ExpandedPanel.IsHitTestVisible = true;
@@ -230,8 +236,14 @@ public partial class MainWindow : Window
         if (_isHovered) _timer.Start(); // курсор мог уйти, пока мы ждали
     }
 
+    // Высота раскрытого островка = высота текущей страницы (у чата она больше)
+    private double ExpandedHeight => _pages[_pageIndex].Height;
+
     private void Island_MouseLeave(object sender, MouseEventArgs e)
     {
+        // Открыто меню выбора модели: мышь ушла в него, а не с островка
+        if (_modelMenu?.IsOpen == true) return;
+
         // Пока вы печатаете в чате, островок не сворачиваем
         if (ChatInput.IsKeyboardFocused) return;
 
@@ -512,6 +524,7 @@ public partial class MainWindow : Window
         Slide(newPage, direction * 30, 0, 1);
 
         _pageIndex = newIndex;
+        AnimateSize(380, ExpandedHeight); // чат выше остальных страниц
         UpdateDots();
 
         // Сразу обновляем данные новой страницы
@@ -593,6 +606,7 @@ public partial class MainWindow : Window
     // Курсор ушёл из поля ввода: если мышь не на островке, сворачиваем его
     private void ChatInput_LostKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
     {
+        if (_modelMenu?.IsOpen == true) return; // фокус ушёл в меню выбора модели
         if (!Island.IsMouseOver) Collapse();
     }
 
@@ -603,27 +617,132 @@ public partial class MainWindow : Window
         string text = ChatInput.Text.Trim();
         if (text.Length == 0) return;
 
-        if (!_chat.HasKey)
-        {
-            ChatAnswer.Text = "Не найден API-ключ. Задайте переменную окружения " +
-                              "ANTHROPIC_API_KEY и перезапустите программу.";
-            return;
-        }
-
         _chatBusy = true;
+        int requestId = ++_chatRequestId;
         ChatInput.Clear();
         ChatAnswer.Text = "Думаю…";
         ChatScroll.ScrollToTop();
 
         try
         {
-            var (ok, reply) = await _chat.AskAsync(text);
-            ChatAnswer.Text = reply;
-            ChatScroll.ScrollToTop();
+            // Ответ приходит по кусочкам: показываем его по мере появления
+            var (ok, reply) = await _chat.AskStreamingAsync(text, partial =>
+            {
+                if (requestId != _chatRequestId) return; // пока ждали, начали новый чат
+
+                ChatAnswer.Text = partial.Length == 0 ? "Думаю…" : partial;
+                ChatScroll.ScrollToEnd(); // следим за концом текста, пока он пишется
+            });
+
+            if (requestId != _chatRequestId) return;
+
+            // Пустое сообщение = ответ прервали сами (например, нажали «Новый чат»)
+            if (ok || reply.Length > 0) ChatAnswer.Text = reply;
+            ChatScroll.ScrollToTop(); // готовый ответ читаем с начала
         }
         finally
         {
-            _chatBusy = false;
+            if (requestId == _chatRequestId) _chatBusy = false;
+        }
+    }
+
+    // Новый чат: прерываем ответ (если он пишется) и очищаем историю
+    private void StartNewChat()
+    {
+        _chatRequestId++;
+        _chatBusy = false;
+        _chat.ResetConversation();
+        ChatAnswer.Text = "Спросите что-нибудь…";
+        ChatScroll.ScrollToTop();
+    }
+
+    private void NewChat_Click(object sender, RoutedEventArgs e) => StartNewChat();
+
+    // ---------- Выбор модели ----------
+
+    private void UpdateModelButton() => ModelButton.Content = ChatService.FindModel(_chat.ModelId).Title;
+
+    private void ModelButton_Click(object sender, RoutedEventArgs e)
+    {
+        _modelMenu = new ContextMenu
+        {
+            PlacementTarget = ModelButton,
+            Placement = PlacementMode.Bottom,
+            Background = new SolidColorBrush(Color.FromRgb(0x1C, 0x1C, 0x1E)),
+            Foreground = Brushes.White,
+            BorderBrush = new SolidColorBrush(Color.FromArgb(0x33, 0xFF, 0xFF, 0xFF)),
+            HasDropShadow = true
+        };
+
+        foreach (var model in ChatService.Models)
+        {
+            var header = new StackPanel { Orientation = Orientation.Horizontal };
+            header.Children.Add(new TextBlock { Text = model.Title, Foreground = Brushes.White });
+            header.Children.Add(new TextBlock
+            {
+                Text = "  " + model.Hint,
+                Foreground = new SolidColorBrush(Color.FromArgb(0x88, 0xFF, 0xFF, 0xFF))
+            });
+
+            var item = new MenuItem
+            {
+                Header = header,
+                IsCheckable = true,
+                IsChecked = model.Id == _chat.ModelId,
+                Foreground = Brushes.White
+            };
+            item.Click += (_, _) => SelectModel(model.Id);
+            _modelMenu.Items.Add(item);
+        }
+
+        // Меню закрылось, а мышь уже не на островке — сворачиваем
+        _modelMenu.Closed += (_, _) =>
+        {
+            if (!Island.IsMouseOver && !ChatInput.IsKeyboardFocused) Collapse();
+        };
+
+        _modelMenu.IsOpen = true;
+    }
+
+    private void SelectModel(string modelId)
+    {
+        if (modelId == _chat.ModelId) return;
+
+        _chat.ModelId = modelId;
+        _settings.ChatModel = modelId;
+        SettingsService.Save(_settings);
+        UpdateModelButton();
+        // История сохраняется: новая модель продолжит тот же диалог
+    }
+
+    // ---------- Логотип Claude ----------
+
+    // Оранжевая «звёздочка» из лучей разной длины, как у логотипа Claude
+    private void BuildClaudeLogo()
+    {
+        var brush = new SolidColorBrush(Color.FromRgb(0xD9, 0x77, 0x57));
+        brush.Freeze();
+
+        const double center = 9;
+        double[] lengths = { 9, 7, 8.5, 6.5, 9, 7.5, 8, 6.5, 9, 7, 8.5, 7.5 }; // «живая» неровность лучей
+
+        for (int i = 0; i < lengths.Length; i++)
+        {
+            double length = lengths[i];
+            var ray = new Rectangle
+            {
+                Width = 2.2,
+                Height = length,
+                RadiusX = 1.1,
+                RadiusY = 1.1,
+                Fill = brush,
+                // Луч растёт от центра наружу и поворачивается вокруг центра
+                RenderTransformOrigin = new Point(0.5, 1),
+                RenderTransform = new RotateTransform(i * 360.0 / lengths.Length)
+            };
+            Canvas.SetLeft(ray, center - ray.Width / 2);
+            Canvas.SetTop(ray, center - length);
+            ClaudeLogo.Children.Add(ray);
         }
     }
 
@@ -1162,11 +1281,7 @@ public partial class MainWindow : Window
         var menu = new Forms.ContextMenuStrip();
         menu.Opening += (_, _) => autoStartItem.Checked = AutoStartService.IsEnabled;
         menu.Items.Add("Показать / скрыть", null, (_, _) => ToggleVisible());
-        menu.Items.Add("Новый диалог с Claude", null, (_, _) =>
-        {
-            _chat.ResetConversation();
-            ChatAnswer.Text = "Спросите что-нибудь…";
-        });
+        menu.Items.Add("Новый диалог с Claude", null, (_, _) => StartNewChat());
         menu.Items.Add(_osdMenuItem);
         menu.Items.Add(autoStartItem);
         menu.Items.Add(fullscreenItem);

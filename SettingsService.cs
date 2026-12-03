@@ -12,6 +12,9 @@ public class AppSettings
 
     // Прятать островок, когда видео, игра или презентация открыты на весь экран
     public bool HideInFullscreen { get; set; } = true;
+
+    // Модель Claude в чате
+    public string ChatModel { get; set; } = ChatService.DefaultModelId;
 }
 
 // Загружает и сохраняет настройки в %AppData%\DynamicIsland\settings.json

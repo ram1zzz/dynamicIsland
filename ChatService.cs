@@ -11,23 +11,36 @@ using Anthropic.Models.Beta.Messages;
 
 namespace DynamicIsland;
 
+// Провайдер чата
+public enum ChatProvider
+{
+    Antigravity,
+    Claude
+}
+
 // Модель, которую можно выбрать в чате
 public record ChatModel(
-    string Id,              // идентификатор для API
-    string Title,           // название в меню
-    string Hint,            // короткое пояснение
-    bool SupportsFallback); // есть ли у модели запасная на случай отказа
+    string Id,                 // идентификатор для API / CLI
+    string Title,              // название в меню
+    string Hint,               // короткое пояснение
+    ChatProvider Provider,     // через что работает модель
+    bool SupportsFallback = false); // есть ли у модели запасная на случай отказа
 
 public class ChatService : IDisposable
 {
     public static readonly ChatModel[] Models =
     {
-        new("claude-haiku-5-5", "Haiku 5.5", "быстрая", false),
-        new("claude-sonnet-5-5", "Sonnet 5.5", "сбалансированная", true),
-        new("claude-opus-5-5", "Opus 5.5", "самая умная", true),
+        new("gemini-4-hydrogen-low", "Hydrogen Low", "быстрая · agy", ChatProvider.Antigravity),
+        new("gemini-4-hydrogen-medium", "Hydrogen Medium", "сбалансированная · agy", ChatProvider.Antigravity),
+        new("gemini-4-hydrogen-high", "Hydrogen High", "умная · agy", ChatProvider.Antigravity),
+        new("gemini-4-hydrogen-xhigh", "Hydrogen XHigh", "максимум · agy", ChatProvider.Antigravity),
+        new("claude-haiku-5-5", "Haiku 5.5", "быстрая · API", ChatProvider.Claude),
+        new("claude-sonnet-5-5", "Sonnet 5.5", "сбалансированная · API", ChatProvider.Claude, true),
+        new("claude-opus-5-5", "Opus 5.5", "самая умная · API", ChatProvider.Claude, true),
     };
 
-    public const string DefaultModelId = "claude-haiku-5-5";
+    public static string DefaultModelId =>
+        AgyService.IsAvailable ? "gemini-4-hydrogen-low" : "claude-haiku-5-5";
 
     private const int MaxHistoryMessages = 12; // чётное число: храним пары «вопрос + ответ»
 
@@ -38,23 +51,26 @@ public class ChatService : IDisposable
 
     // Клиент сам находит ключ: переменная ANTHROPIC_API_KEY или вход через «ant auth login»
     private AnthropicClient? _client;
+    private readonly AgyService _agy = new();
 
-    // История переписки: роль ("user" / "assistant") и текст
+    // История переписки для Claude: роль ("user" / "assistant") и текст
     private List<(string Role, string Text)> _history = new();
 
     private CancellationTokenSource? _current; // идущий сейчас ответ (чтобы его можно было прервать)
 
     public string ModelId { get; set; } = DefaultModelId;
 
-    public static ChatModel FindModel(string id) =>
-        Models.FirstOrDefault(m => m.Id == id) ?? Models[0];
+    public static ChatModel FindModel(string? id) =>
+        Models.FirstOrDefault(m => m.Id == id)
+        ?? Models.First(m => m.Id == DefaultModelId);
 
-    // Новый диалог: прерываем текущий ответ и забываем историю
+    // Новый диалог: прерываем текущий ответ и забываем историю обоих провайдеров
     public void ResetConversation()
     {
         _current?.Cancel();
         _current = null;  // отменили сами — это не тайм-аут
         _history = new(); // идущий запрос (если есть) допишет в старый список, который уже не нужен
+        _agy.ResetConversation();
     }
 
     // Отправить вопрос и получать ответ по кусочкам.
@@ -62,6 +78,15 @@ public class ChatService : IDisposable
     // Возвращает (получилось ли, итоговый текст или сообщение об ошибке)
     public async Task<(bool Ok, string Text)> AskStreamingAsync(string userText, Action<string> onText)
     {
+        var model = FindModel(ModelId);
+
+        if (model.Provider == ChatProvider.Antigravity)
+        {
+            _current?.Cancel();
+            _current = null;
+            return await _agy.AskStreamingAsync(userText, model.Id, onText);
+        }
+
         _current?.Cancel();
         using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         _current = cts;
@@ -69,8 +94,6 @@ public class ChatService : IDisposable
         var history = _history; // если во время ответа нажмут «Новый чат», историю не трогаем
         history.Add(("user", userText));
         int myGeneration = history.Count;
-
-        var model = FindModel(ModelId);
 
         try
         {
@@ -186,7 +209,10 @@ public class ChatService : IDisposable
 
     public void Dispose()
     {
-        _current?.Cancel();
+        var cts = _current;
+        _current = null;
+        cts?.Cancel();
+        _agy.Dispose();
         _client?.Dispose();
     }
 }

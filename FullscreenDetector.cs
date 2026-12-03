@@ -36,6 +36,8 @@ public static class FullscreenDetector
     // ownWindow — окно островка: проверяем только тот монитор, на котором он стоит
     public static bool IsForegroundFullscreen(IntPtr ownWindow)
     {
+        if (ownWindow == IntPtr.Zero) return false;
+
         try
         {
             IntPtr fg = GetForegroundWindow();

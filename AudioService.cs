@@ -11,6 +11,7 @@ public class AudioService : IDisposable, IMMNotificationClient
     private readonly object _lock = new();   // защита от одновременного доступа из разных потоков
     private MMDevice? _device;               // для поиска Spotify
     private MMDevice? _masterDevice;         // для общей громкости
+    private AudioSessionControl? _spotifySession;
     private SimpleAudioVolume? _spotifyVolume;
 
     // Событие: общая громкость изменилась (громкость 0..1, выключен ли звук)
@@ -124,58 +125,95 @@ public class AudioService : IDisposable, IMMNotificationClient
 
     // ---------- Громкость Spotify ----------
 
-    public bool HasSession => _spotifyVolume != null;
+    public bool HasSession
+    {
+        get
+        {
+            lock (_lock) { return _spotifyVolume != null; }
+        }
+    }
 
     public bool Refresh()
     {
-        _spotifyVolume = null;
-
-        try
+        lock (_lock)
         {
-            _device?.Dispose();
-            _device = _enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+            DetachSpotifySession();
 
-            var sessions = _device.AudioSessionManager.Sessions;
-            for (int i = 0; i < sessions.Count; i++)
+            try
             {
-                var session = sessions[i];
-                int pid = (int)session.GetProcessID;
-                if (pid == 0) continue; // системные звуки Windows
+                _device = _enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
 
-                try
+                var sessions = _device.AudioSessionManager.Sessions;
+                for (int i = 0; i < sessions.Count; i++)
                 {
-                    using var process = Process.GetProcessById(pid);
-                    if (process.ProcessName.Contains("Spotify", StringComparison.OrdinalIgnoreCase))
+                    var session = sessions[i];
+                    int pid = (int)session.GetProcessID;
+                    if (pid == 0)
                     {
-                        _spotifyVolume = session.SimpleAudioVolume;
-                        break;
+                        session.Dispose(); // системные звуки Windows
+                        continue;
                     }
-                }
-                catch
-                {
-                    // процесс мог закрыться, пока мы его проверяли: пропускаем
+
+                    bool matched = false;
+                    try
+                    {
+                        using var process = Process.GetProcessById(pid);
+                        if (process.ProcessName.Contains("Spotify", StringComparison.OrdinalIgnoreCase))
+                        {
+                            _spotifySession = session;
+                            _spotifyVolume = session.SimpleAudioVolume;
+                            matched = true;
+                        }
+                    }
+                    catch
+                    {
+                        // процесс мог закрыться, пока мы его проверяли: пропускаем
+                    }
+
+                    if (!matched) session.Dispose();
+                    else break;
                 }
             }
-        }
-        catch
-        {
-            // нет звукового устройства или другая проблема
-        }
+            catch
+            {
+                // нет звукового устройства или другая проблема
+            }
 
-        return HasSession;
+            return _spotifyVolume != null;
+        }
+    }
+
+    private void DetachSpotifySession()
+    {
+        try { _spotifyVolume?.Dispose(); }
+        catch { }
+        try { _spotifySession?.Dispose(); }
+        catch { }
+        try { _device?.Dispose(); }
+        catch { }
+
+        _spotifyVolume = null;
+        _spotifySession = null;
+        _device = null;
     }
 
     public float? GetSpotifyVolume()
     {
-        try { return _spotifyVolume?.Volume; }
-        catch { return null; }
+        lock (_lock)
+        {
+            try { return _spotifyVolume?.Volume; }
+            catch { return null; }
+        }
     }
 
     public void SetSpotifyVolume(float volume)
     {
-        if (_spotifyVolume == null) return;
-        try { _spotifyVolume.Volume = Math.Clamp(volume, 0f, 1f); }
-        catch { }
+        lock (_lock)
+        {
+            if (_spotifyVolume == null) return;
+            try { _spotifyVolume.Volume = Math.Clamp(volume, 0f, 1f); }
+            catch { }
+        }
     }
 
     // ---------- Уведомления Windows об устройствах ----------
@@ -198,9 +236,12 @@ public class AudioService : IDisposable, IMMNotificationClient
         try { _enumerator.UnregisterEndpointNotificationCallback(this); }
         catch { }
 
-        lock (_lock) { DetachMasterDevice(); }
+        lock (_lock)
+        {
+            DetachMasterDevice();
+            DetachSpotifySession();
+        }
 
-        _device?.Dispose();
         _enumerator.Dispose();
     }
 }

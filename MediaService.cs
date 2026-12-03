@@ -145,8 +145,8 @@ public class MediaService
         if (s != null) await s.TryTogglePlayPauseAsync();
     }
 
-        // Загружаем обложку текущей песни (или null, если её нет)
-    public async Task<BitmapImage?> GetCoverAsync()
+    // Загружаем обложку текущей песни (или null, если её нет)
+    public async Task<BitmapImage?> GetCoverAsync(string? expectedTitle = null, string? expectedArtist = null)
     {
         var session = GetSession();
         if (session == null) return null;
@@ -154,6 +154,9 @@ public class MediaService
         try
         {
             var props = await session.TryGetMediaPropertiesAsync();
+            if (expectedTitle != null && (props.Title != expectedTitle || props.Artist != expectedArtist))
+                return null;
+
             var thumbnail = props.Thumbnail;
             if (thumbnail == null) return null;
 

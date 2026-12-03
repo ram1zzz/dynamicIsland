@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -17,6 +18,16 @@ namespace DynamicIsland;
 
 public partial class MainWindow : Window
 {
+    private const int GWL_EXSTYLE = -20;
+    private const int WS_EX_TOOLWINDOW = 0x00000080;
+    private const int WS_EX_APPWINDOW = 0x00040000;
+
+    [DllImport("user32.dll")]
+    private static extern int GetWindowLong(IntPtr hwnd, int index);
+
+    [DllImport("user32.dll")]
+    private static extern int SetWindowLong(IntPtr hwnd, int index, int newStyle);
+
     private Forms.NotifyIcon? _tray;
     private Forms.ToolStripMenuItem? _osdMenuItem; // флажок «Скрывать системный индикатор»
 
@@ -43,11 +54,12 @@ public partial class MainWindow : Window
     private bool _chatBusy;       // ждём ответ от Claude
     private int _chatRequestId;   // номер текущего вопроса: устаревшие ответы не должны затирать новый чат
     private Popup? _modelMenu; // меню выбора модели
+    private long _modelMenuClosedOnButtonTick;
     private FrameworkElement? _activeToast; // какая именно (громкость/яркость или Wi-Fi)
 
     // Страницы раскрытого островка
     private readonly List<FrameworkElement> _pages = new();
-    private int _pageIndex;       // номер текущей страницы: 0 = Spotify, 1 = Батарея, 2 = Чат
+    private int _pageIndex;       // номер текущей страницы: 0 = Spotify, 1 = Батарея, 2 = Чат, 3 = Управление
     private long _lastWheelTick;  // когда в последний раз крутили колёсико
 
     private string _lastTrackKey = "";
@@ -76,8 +88,11 @@ public partial class MainWindow : Window
     // Часы и заряд в спокойном виде. Тик раз в секунду дешёвый: текст меняется, только когда нужно
     private readonly DispatcherTimer _clockTimer = new() { Interval = TimeSpan.FromSeconds(1) };
     private int _batteryTick;   // заряд читаем не каждую секунду, а раз в 10 тиков
-    private bool? _lastPluggedIn;
-    private int _controlsTick;    // вкладка «Управление»: интернет обновляем раз в 3 секунды // было ли подключено к сети при прошлой проверке (null = ещё не проверяли)
+    private bool? _lastPluggedIn; // было ли подключено к сети при прошлой проверке (null = ещё не проверяли)
+    private int _controlsTick;    // вкладка «Управление»: интернет обновляем раз в 3 секунды
+    private bool _controlsRefreshing;
+    private bool _controlsFullPending;
+    private bool _spotifyVolumeRefreshing;
 
     // Цвета заполнения батареи
     private static readonly Brush ChargingBrush = new SolidColorBrush(Color.FromRgb(0x34, 0xC7, 0x59)); // зелёный
@@ -91,6 +106,7 @@ public partial class MainWindow : Window
         Loaded += OnLoaded;
         BuildEqualizer();
         BuildClaudeLogo();
+        AgyLogo.Content = ModelIcons.CreateAntigravityLogo(18);
 
         _chat.ModelId = ChatService.FindModel(_settings.ChatModel).Id;
         UpdateModelButton();
@@ -111,6 +127,7 @@ public partial class MainWindow : Window
 
         // Зарядку подключили или отключили — обновляем значок сразу, не дожидаясь таймера
         Microsoft.Win32.SystemEvents.PowerModeChanged += OnPowerModeChanged;
+        Microsoft.Win32.SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
 
         // Список страниц: порядок = порядок переключения
         _pages.Add(SpotifyPage);
@@ -118,7 +135,8 @@ public partial class MainWindow : Window
         _pages.Add(ChatPage);
         _pages.Add(ControlsPage);
 
-        // Ползунки вкладки «Управление»
+        // Ползунки
+        AttachSlider(VolumeHit, VolumeBar, v => _audio.SetSpotifyVolume((float)v));
         AttachSlider(ControlVolumeHit, ControlVolumeBar, v =>
         {
             _audio.SetMasterVolume((float)v);
@@ -141,7 +159,7 @@ public partial class MainWindow : Window
                 await RefreshMediaAsync();
 
                 // Если Spotify ещё не нашёлся (пока ничего не играло), ищем снова
-                if (!_audio.HasSession) RefreshSpotifyVolume();
+                if (!_audio.HasSession) _ = RefreshSpotifyVolumeAsync();
             }
             else if (_pageIndex == 1)
             {
@@ -150,7 +168,7 @@ public partial class MainWindow : Window
             }
             else if (_pageIndex == 3 && ++_controlsTick >= 3)
             {
-                RefreshControls(full: false);
+                await RefreshControlsAsync(full: false);
             }
         };
 
@@ -180,10 +198,34 @@ public partial class MainWindow : Window
         CreateTrayIcon();
     }
 
-    private async void OnLoaded(object sender, RoutedEventArgs e)
+    protected override void OnSourceInitialized(EventArgs e)
+    {
+        base.OnSourceInitialized(e);
+
+        // Не показываем прозрачное окно-оверлей в Alt+Tab
+        var hwnd = new WindowInteropHelper(this).Handle;
+        int exStyle = GetWindowLong(hwnd, GWL_EXSTYLE);
+        SetWindowLong(hwnd, GWL_EXSTYLE, (exStyle | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW);
+    }
+
+    private void PositionAtTopCenter()
     {
         Left = (SystemParameters.PrimaryScreenWidth - Width) / 2;
         Top = 8;
+    }
+
+    private void OnDisplaySettingsChanged(object? sender, EventArgs e)
+    {
+        if (_cleanedUp) return;
+        Dispatcher.InvokeAsync(() =>
+        {
+            if (!_cleanedUp) PositionAtTopCenter();
+        });
+    }
+
+    private async void OnLoaded(object sender, RoutedEventArgs e)
+    {
+        PositionAtTopCenter();
 
         // Следим за общей громкостью, яркостью и сетью
         _audio.StartMasterWatch();
@@ -248,9 +290,10 @@ public partial class MainWindow : Window
         ExpandedPanel.IsHitTestVisible = true;
 
         // При раскрытии один раз обновляем всё сразу
-        RefreshSpotifyVolume();
+        _ = RefreshSpotifyVolumeAsync();
         RefreshBattery();
         if (_pageIndex == 1) _ = RefreshDevicesAsync();
+        else if (_pageIndex == 3) _ = RefreshControlsAsync(full: true);
         await RefreshMediaAsync();
 
         if (_isHovered) _timer.Start(); // курсор мог уйти, пока мы ждали
@@ -367,15 +410,23 @@ public partial class MainWindow : Window
         _lastPluggedIn = info.IsPluggedIn;
     }
 
-    private async void OnPowerModeChanged(object sender, Microsoft.Win32.PowerModeChangedEventArgs e)
+    private async void OnPowerModeChanged(object? sender, Microsoft.Win32.PowerModeChangedEventArgs e)
     {
-        if (e.Mode != Microsoft.Win32.PowerModes.StatusChange) return;
+        if (_cleanedUp || e.Mode != Microsoft.Win32.PowerModes.StatusChange) return;
 
-        await Dispatcher.InvokeAsync(() => RefreshCompactIdle(forceBattery: true));
+        await Dispatcher.InvokeAsync(() =>
+        {
+            if (!_cleanedUp) RefreshCompactIdle(forceBattery: true);
+        });
 
         // Windows иногда обновляет состояние питания чуть позже события — проверяем ещё раз
         await Task.Delay(1000);
-        await Dispatcher.InvokeAsync(() => RefreshCompactIdle(forceBattery: true));
+        if (_cleanedUp) return;
+
+        await Dispatcher.InvokeAsync(() =>
+        {
+            if (!_cleanedUp) RefreshCompactIdle(forceBattery: true);
+        });
     }
 
     // Цвет заряда: зелёный при зарядке, красный при низком заряде, иначе белый
@@ -561,7 +612,7 @@ public partial class MainWindow : Window
         // Сразу обновляем данные новой страницы
         if (newIndex == 0)
         {
-            RefreshSpotifyVolume();
+            _ = RefreshSpotifyVolumeAsync();
             _ = RefreshMediaAsync();
         }
         else if (newIndex == 1)
@@ -571,7 +622,7 @@ public partial class MainWindow : Window
         }
         else if (newIndex == 3)
         {
-            RefreshControls(full: true);
+            _ = RefreshControlsAsync(full: true);
         }
     }
 
@@ -695,10 +746,15 @@ public partial class MainWindow : Window
 
     // ---------- Выбор модели ----------
 
-    // Кнопка: маленький значок модели + название
+    // Кнопка: маленький значок модели + название, и шапка активного провайдера
     private void UpdateModelButton()
     {
         var model = ChatService.FindModel(_chat.ModelId);
+
+        bool isAgy = model.Provider == ChatProvider.Antigravity;
+        ClaudeLogo.Visibility = isAgy ? Visibility.Collapsed : Visibility.Visible;
+        AgyLogo.Visibility = isAgy ? Visibility.Visible : Visibility.Collapsed;
+        ChatProviderTitle.Text = isAgy ? "Antigravity" : "Claude";
 
         var content = new StackPanel { Orientation = Orientation.Horizontal };
         var glyph = ModelIcons.CreateGlyph(model.Id, 11);
@@ -716,15 +772,56 @@ public partial class MainWindow : Window
         ModelButton.Content = content;
     }
 
-    private const double ModelMenuWidth = 220;
+    private const double ModelMenuWidth = 240;
 
-    // Тёмное меню со скруглёнными углами: значок, название, подпись, галочка у выбранной
+    // Тёмное меню со скруглёнными углами: провайдеры, значок, название, подпись, галочка
     private void ModelButton_Click(object sender, RoutedEventArgs e)
     {
+        if (_modelMenu?.IsOpen == true)
+        {
+            _modelMenu.IsOpen = false;
+            return;
+        }
+
+        // При повторном клике по кнопке StaysOpen=False закрывает Popup на MouseDown: не открываем его снова
+        if (Environment.TickCount64 - _modelMenuClosedOnButtonTick < 300)
+        {
+            _modelMenuClosedOnButtonTick = 0;
+            return;
+        }
+
         var list = new StackPanel();
+        ChatProvider? lastProvider = null;
 
         foreach (var model in ChatService.Models)
+        {
+            if (lastProvider != model.Provider)
+            {
+                if (lastProvider != null)
+                {
+                    list.Children.Add(new Border
+                    {
+                        Height = 1,
+                        Background = new SolidColorBrush(Color.FromArgb(0x18, 0xFF, 0xFF, 0xFF)),
+                        Margin = new Thickness(8, 4, 8, 4)
+                    });
+                }
+
+                list.Children.Add(new TextBlock
+                {
+                    Text = model.Provider == ChatProvider.Antigravity
+                        ? "Antigravity (локальный agy)"
+                        : "Claude (Anthropic API)",
+                    Foreground = new SolidColorBrush(Color.FromArgb(0x77, 0xFF, 0xFF, 0xFF)),
+                    FontSize = 10,
+                    FontWeight = FontWeights.SemiBold,
+                    Margin = new Thickness(8, 4, 8, 2)
+                });
+                lastProvider = model.Provider;
+            }
+
             list.Children.Add(BuildModelMenuItem(model));
+        }
 
         _modelMenu = new Popup
         {
@@ -756,6 +853,8 @@ public partial class MainWindow : Window
         // Меню закрылось, а мышь уже не на островке — сворачиваем
         _modelMenu.Closed += (_, _) =>
         {
+            if (ModelButton.IsMouseOver)
+                _modelMenuClosedOnButtonTick = Environment.TickCount64;
             if (!Island.IsMouseOver && !ChatInput.IsKeyboardFocused) Collapse();
         };
 
@@ -867,28 +966,62 @@ public partial class MainWindow : Window
 
     // ---------- Вкладка «Управление» ----------
 
-    // full: ещё и яркость с ночным светом (их читать дольше, поэтому только при открытии вкладки)
-    private void RefreshControls(bool full)
+    // full: ещё и яркость с ночным светом (их читать дольше, поэтому выполняем в фоне при открытии вкладки)
+    private async Task RefreshControlsAsync(bool full)
     {
-        _controlsTick = 0;
+        if (_controlsRefreshing)
+        {
+            if (full) _controlsFullPending = true;
+            return;
+        }
 
-        UpdateControlVolume(_audio.GetMasterVolume(), _audio.IsMasterMuted());
+        _controlsRefreshing = true;
+        try
+        {
+            do
+            {
+                bool doFull = full || _controlsFullPending;
+                _controlsFullPending = false;
+                full = false;
+                _controlsTick = 0;
 
-        var (icon, name, status) = WifiService.GetInternetStatus();
-        ControlNetIcon.Text = icon;
-        ControlNetName.Text = name;
-        ControlNetStatus.Text = status;
+                UpdateControlVolume(_audio.GetMasterVolume(), _audio.IsMasterMuted());
 
-        if (!full) return;
+                var netTask = Task.Run(WifiService.GetInternetStatus);
+                Task<int?>? brightnessTask = doFull ? Task.Run(BrightnessService.GetLevel) : null;
+                Task<bool?>? nightLightTask = doFull ? Task.Run(NightLightService.IsEnabled) : null;
 
-        // Яркость: на ПК и внешних мониторах Windows её не даёт — показываем блёклый ползунок
-        int? brightness = BrightnessService.GetLevel();
-        ControlBrightnessRow.Opacity = brightness == null ? 0.35 : 1;
-        ControlBrightnessHit.IsHitTestVisible = brightness != null;
-        ControlBrightnessBar.Value = (brightness ?? 0) / 100.0;
-        ControlBrightnessText.Text = brightness?.ToString() ?? "—";
+                var (icon, name, status) = await netTask;
+                if (_cleanedUp) return;
 
-        UpdateNightLightTile(NightLightService.IsEnabled());
+                ControlNetIcon.Text = icon;
+                ControlNetName.Text = name;
+                ControlNetStatus.Text = status;
+
+                if (doFull)
+                {
+                    int? brightness = await brightnessTask!;
+                    bool? nightLight = await nightLightTask!;
+                    if (_cleanedUp) return;
+
+                    // Яркость: на ПК и внешних мониторах Windows её не даёт — показываем блёклый ползунок
+                    ControlBrightnessRow.Opacity = brightness == null ? 0.35 : 1;
+                    ControlBrightnessHit.IsHitTestVisible = brightness != null;
+                    if (!ControlBrightnessHit.IsMouseCaptured)
+                    {
+                        ControlBrightnessBar.Value = (brightness ?? 0) / 100.0;
+                        ControlBrightnessText.Text = brightness?.ToString() ?? "—";
+                    }
+
+                    UpdateNightLightTile(nightLight);
+                }
+            }
+            while (_controlsFullPending);
+        }
+        finally
+        {
+            _controlsRefreshing = false;
+        }
     }
 
     private void UpdateControlVolume(float volume, bool muted)
@@ -906,6 +1039,7 @@ public partial class MainWindow : Window
     {
         void Apply(MouseEventArgs e)
         {
+            if (hit.ActualWidth <= 0) return;
             double ratio = Math.Clamp(e.GetPosition(hit).X / hit.ActualWidth, 0, 1);
             bar.Value = ratio;
             onChange(ratio);
@@ -1376,7 +1510,7 @@ public partial class MainWindow : Window
             if (!_coverLoaded && _coverTries < 3)
             {
                 _coverTries++;
-                var cover = await _media.GetCoverAsync();
+                var cover = await _media.GetCoverAsync(info.Title, info.Artist);
 
                 if (key == _lastTrackKey) // пока грузили, песня могла снова смениться
                 {
@@ -1453,35 +1587,28 @@ public partial class MainWindow : Window
 
     // ---------- Громкость Spotify (ползунок) ----------
 
-    private void RefreshSpotifyVolume()
+    private async Task RefreshSpotifyVolumeAsync()
     {
-        bool found = _audio.Refresh();
-        VolumeBar.Value = _audio.GetSpotifyVolume() ?? 0;
-        VolumeHit.Opacity = found ? 1 : 0.4; // блеклый, если Spotify пока не найден
-    }
+        if (_spotifyVolumeRefreshing) return;
+        _spotifyVolumeRefreshing = true;
 
-    private void VolumeHit_MouseDown(object sender, MouseButtonEventArgs e)
-    {
-        VolumeHit.CaptureMouse(); // «захватываем» мышь, чтобы можно было тянуть ползунок
-        SetVolumeFromMouse(e);
-    }
+        try
+        {
+            var (found, volume) = await Task.Run(() =>
+            {
+                bool ok = _audio.Refresh();
+                return (ok, _audio.GetSpotifyVolume());
+            });
+            if (_cleanedUp) return;
 
-    private void VolumeHit_MouseMove(object sender, MouseEventArgs e)
-    {
-        if (VolumeHit.IsMouseCaptured) SetVolumeFromMouse(e);
-    }
-
-    private void VolumeHit_MouseUp(object sender, MouseButtonEventArgs e)
-    {
-        VolumeHit.ReleaseMouseCapture();
-    }
-
-    private void SetVolumeFromMouse(MouseEventArgs e)
-    {
-        // Где мышь внутри полосы: от 0 (слева) до 1 (справа)
-        double ratio = Math.Clamp(e.GetPosition(VolumeHit).X / VolumeHit.ActualWidth, 0, 1);
-        VolumeBar.Value = ratio;
-        _audio.SetSpotifyVolume((float)ratio);
+            if (!VolumeHit.IsMouseCaptured)
+                VolumeBar.Value = volume ?? 0;
+            VolumeHit.Opacity = found ? 1 : 0.4; // блеклый, если Spotify пока не найден
+        }
+        finally
+        {
+            _spotifyVolumeRefreshing = false;
+        }
     }
 
     // ---------- Трей и выход ----------
@@ -1519,7 +1646,7 @@ public partial class MainWindow : Window
         var menu = new Forms.ContextMenuStrip();
         menu.Opening += (_, _) => autoStartItem.Checked = AutoStartService.IsEnabled;
         menu.Items.Add("Показать / скрыть", null, (_, _) => ToggleVisible());
-        menu.Items.Add("Новый диалог с Claude", null, (_, _) => StartNewChat());
+        menu.Items.Add("Новый диалог в чате", null, (_, _) => StartNewChat());
         menu.Items.Add(_osdMenuItem);
         menu.Items.Add(autoStartItem);
         menu.Items.Add(fullscreenItem);
@@ -1589,6 +1716,7 @@ public partial class MainWindow : Window
         _pauseTimer.Stop();
         _clockTimer.Stop();
         Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+        Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
         _keys.Dispose(); // первым делом возвращаем системный индикатор
 
         if (_tray != null)

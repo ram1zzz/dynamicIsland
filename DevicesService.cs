@@ -114,13 +114,15 @@ public class DevicesService : IDisposable
             }
         }
 
-        var result = new List<BtDevice>();
-        foreach (var (container, entry) in byContainer)
-        {
-            if (!entry.Connected || entry.Name == null) continue;
-            result.Add(new BtDevice(entry.Name, entry.Icon, await ReadBatteryAsync(container)));
-        }
+        var pending = byContainer
+            .Where(kv => kv.Value.Connected && kv.Value.Name != null)
+            .Select(async kv => new BtDevice(
+                kv.Value.Name!,
+                kv.Value.Icon,
+                await ReadBatteryAsync(kv.Key)))
+            .ToList();
 
+        var result = await Task.WhenAll(pending);
         return result.OrderBy(d => d.Name, StringComparer.CurrentCultureIgnoreCase).ToList();
     }
 

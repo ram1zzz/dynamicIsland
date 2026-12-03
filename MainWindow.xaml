@@ -37,7 +37,7 @@
     </Window.Resources>
 
     <Border x:Name="Island" Background="Black" CornerRadius="20"
-            Width="140" Height="36" ClipToBounds="True"
+            Width="176" Height="36" ClipToBounds="True"
             HorizontalAlignment="Center" VerticalAlignment="Top"
             MouseEnter="Island_MouseEnter" MouseLeave="Island_MouseLeave"
             MouseWheel="Island_MouseWheel">
@@ -237,10 +237,7 @@
 
                                     <!-- Невидимая «зона нажатия» повыше, чтобы удобно попадать мышью -->
                                     <Grid x:Name="VolumeHit" Grid.Column="1" Height="24" Margin="8,0,0,0"
-                                          Background="Transparent" Cursor="Hand"
-                                          MouseLeftButtonDown="VolumeHit_MouseDown"
-                                          MouseMove="VolumeHit_MouseMove"
-                                          MouseLeftButtonUp="VolumeHit_MouseUp">
+                                          Background="Transparent" Cursor="Hand">
                                         <ProgressBar x:Name="VolumeBar" Height="4" Minimum="0" Maximum="1"
                                                      Value="0" BorderThickness="0" IsHitTestVisible="False"
                                                      Foreground="White" Background="#33FFFFFF"
@@ -282,11 +279,13 @@
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
 
-                            <!-- Логотип Claude (рисуется кодом) -->
+                            <!-- Логотип активного провайдера -->
                             <Canvas x:Name="ClaudeLogo" Width="18" Height="18"
                                     VerticalAlignment="Center"/>
+                            <ContentControl x:Name="AgyLogo" Width="18" Height="18"
+                                            VerticalAlignment="Center" Visibility="Collapsed"/>
 
-                            <TextBlock Grid.Column="1" Text="Claude" Foreground="White"
+                            <TextBlock x:Name="ChatProviderTitle" Grid.Column="1" Text="Claude" Foreground="White"
                                        FontSize="13" FontWeight="SemiBold"
                                        VerticalAlignment="Center" Margin="7,0,0,0"/>
 

@@ -20,6 +20,11 @@ public static class ModelIcons
 
     private static Look LookFor(string modelId) => modelId switch
     {
+        // Antigravity (Hydrogen) — оттенки синего, голубого и фиолетового
+        "gemini-4-hydrogen-low" => new(Lightning, Color.FromRgb(0x38, 0xBD, 0xF8), Color.FromRgb(0x3B, 0x82, 0xF6), false),
+        "gemini-4-hydrogen-medium" => new(Sparkle, Color.FromRgb(0x60, 0xA5, 0xFA), Color.FromRgb(0x63, 0x66, 0xF1), false),
+        "gemini-4-hydrogen-high" => new(Sparkle, Color.FromRgb(0x81, 0x8C, 0xF8), Color.FromRgb(0xA8, 0x55, 0xF7), false),
+        "gemini-4-hydrogen-xhigh" => new(Gem, Color.FromRgb(0x22, 0xD3, 0xEE), Color.FromRgb(0xA8, 0x55, 0xF7), true),
         // Haiku — молния: быстрая
         "claude-haiku-5-5" => new(Lightning, Color.FromRgb(0xFF, 0xD6, 0x0A), Color.FromRgb(0xFF, 0x8A, 0x00), false),
         // Sonnet — искра: сбалансированная
@@ -82,6 +87,21 @@ public static class ModelIcons
 
         var picture = new Grid { Width = 24, Height = 24 };
         picture.Children.Add(new Path { Data = Geometry.Parse(look.Geometry), Fill = gradient });
+
+        return new Viewbox { Child = picture, Width = size, Height = size };
+    }
+
+    // Логотип Antigravity / Gemini: четырёхлучевая звезда с градиентом
+    public static FrameworkElement CreateAntigravityLogo(double size)
+    {
+        var gradient = new LinearGradientBrush(
+            Color.FromRgb(0x38, 0xBD, 0xF8),
+            Color.FromRgb(0xA8, 0x55, 0xF7),
+            new Point(0, 0), new Point(1, 1));
+        gradient.Freeze();
+
+        var picture = new Grid { Width = 24, Height = 24 };
+        picture.Children.Add(new Path { Data = Geometry.Parse(Sparkle), Fill = gradient });
 
         return new Viewbox { Child = picture, Width = size, Height = size };
     }

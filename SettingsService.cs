@@ -13,6 +13,10 @@ public class AppSettings
     // Прятать островок, когда видео, игра или презентация открыты на весь экран
     public bool HideInFullscreen { get; set; } = true;
 
+    // Громкость внутри Spotify через Web API: Client ID своего приложения и токен входа
+    public string SpotifyClientId { get; set; } = "";
+    public string SpotifyRefreshToken { get; set; } = "";
+
     // Модель Claude в чате
     public string ChatModel { get; set; } = ChatService.DefaultModelId;
 }

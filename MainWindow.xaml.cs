@@ -32,6 +32,7 @@ public partial class MainWindow : Window
     private Forms.ToolStripMenuItem? _osdMenuItem; // флажок «Скрывать системный индикатор»
 
     private readonly AppSettings _settings = SettingsService.Load();
+    private SpotifyApiService _spotifyApi = null!;
     private bool _cleanedUp; // ресурсы уже освобождены (защита от повторного выхода)
     private bool _fullscreen; // на этом мониторе открыто полноэкранное окно — островок спрятан
 
@@ -139,7 +140,8 @@ public partial class MainWindow : Window
         _pages.Add(ControlsPage);
 
         // Ползунки
-        AttachSlider(VolumeHit, VolumeBar, v => _audio.SetSpotifyVolume((float)v));
+        _spotifyApi = new SpotifyApiService(_settings);
+        AttachSlider(VolumeHit, VolumeBar, v => _ = SetSpotifyVolumeAsync((float)v));
         AttachSlider(ControlVolumeHit, ControlVolumeBar, v =>
         {
             _audio.SetMasterVolume((float)v);
@@ -2075,6 +2077,13 @@ public partial class MainWindow : Window
 
     // ---------- Громкость Spotify (ползунок) ----------
 
+    // Подключён Spotify API — меняем громкость внутри Spotify, иначе (или при ошибке) — в микшере Windows
+    private async Task SetSpotifyVolumeAsync(float volume)
+    {
+        if (_spotifyApi.IsConnected && await _spotifyApi.SetVolumeAsync(volume)) return;
+        _audio.SetSpotifyVolume(volume);
+    }
+
     private async Task RefreshSpotifyVolumeAsync()
     {
         if (_spotifyVolumeRefreshing) return;
@@ -2088,6 +2097,13 @@ public partial class MainWindow : Window
                 return (ok, _audio.GetSpotifyVolume());
             });
             if (_cleanedUp) return;
+
+            if (_spotifyApi.IsConnected)
+            {
+                float? apiVolume = await _spotifyApi.GetVolumeAsync();
+                if (_cleanedUp) return;
+                if (apiVolume != null) { volume = apiVolume; found = true; }
+            }
 
             if (!VolumeHit.IsMouseCaptured)
                 VolumeBar.Value = volume ?? 0;
@@ -2131,13 +2147,23 @@ public partial class MainWindow : Window
             UpdateFullscreen();
         };
 
+        var spotifyItem = new Forms.ToolStripMenuItem();
+        spotifyItem.Click += async (_, _) => await ToggleSpotifyConnectionAsync();
+
         var menu = new Forms.ContextMenuStrip();
-        menu.Opening += (_, _) => autoStartItem.Checked = AutoStartService.IsEnabled;
+        menu.Opening += (_, _) =>
+        {
+            autoStartItem.Checked = AutoStartService.IsEnabled;
+            spotifyItem.Text = _spotifyApi.IsConnected
+                ? "Spotify: отключить громкость внутри Spotify"
+                : "Spotify: подключить громкость внутри Spotify…";
+        };
         menu.Items.Add("Показать / скрыть", null, (_, _) => ToggleVisible());
         menu.Items.Add("Новый диалог в чате", null, (_, _) => StartNewChat());
         menu.Items.Add(_osdMenuItem);
         menu.Items.Add(autoStartItem);
         menu.Items.Add(fullscreenItem);
+        menu.Items.Add(spotifyItem);
         menu.Items.Add(new Forms.ToolStripSeparator());
         menu.Items.Add("Выход", null, (_, _) => ExitApp());
 
@@ -2148,6 +2174,63 @@ public partial class MainWindow : Window
             ContextMenuStrip = menu,
             Visible = true
         };
+    }
+
+    // Подключение / отключение Spotify Web API (громкость внутри самого Spotify)
+    private async Task ToggleSpotifyConnectionAsync()
+    {
+        if (_spotifyApi.IsConnected)
+        {
+            _spotifyApi.Disconnect();
+            return;
+        }
+
+        string? clientId = AskSpotifyClientId(_settings.SpotifyClientId);
+        if (string.IsNullOrWhiteSpace(clientId)) return;
+        _settings.SpotifyClientId = clientId.Trim();
+        SettingsService.Save(_settings);
+
+        string? error = await _spotifyApi.ConnectAsync();
+        if (_cleanedUp) return;
+        if (error != null)
+        {
+            Forms.MessageBox.Show("Не удалось подключить Spotify: " + error, "Dynamic Island");
+            return;
+        }
+
+        Forms.MessageBox.Show("Spotify подключён. Теперь ползунок громкости меняет звук внутри Spotify.",
+            "Dynamic Island");
+        _ = RefreshSpotifyVolumeAsync();
+    }
+
+    private static string? AskSpotifyClientId(string current)
+    {
+        using var form = new Forms.Form
+        {
+            Text = "Подключение Spotify",
+            StartPosition = Forms.FormStartPosition.CenterScreen,
+            FormBorderStyle = Forms.FormBorderStyle.FixedDialog,
+            MaximizeBox = false, MinimizeBox = false, ShowInTaskbar = true, TopMost = true,
+            ClientSize = new System.Drawing.Size(460, 250)
+        };
+        var info = new Forms.Label
+        {
+            Left = 12, Top = 10, Width = 436, Height = 150,
+            Text = string.Join(Environment.NewLine,
+                "1. Откройте developer.spotify.com/dashboard и нажмите Create app.",
+                "2. В Redirect URIs добавьте точно такой адрес:",
+                "    " + SpotifyApiService.RedirectUri,
+                "3. Отметьте Web API и сохраните приложение.",
+                "4. В Settings приложения скопируйте Client ID и вставьте ниже.",
+                "5. Нажмите «Войти»: откроется браузер для разрешения доступа.")
+        };
+        var box = new Forms.TextBox { Left = 12, Top = 170, Width = 436, Text = current };
+        var ok = new Forms.Button { Text = "Войти", Left = 262, Top = 205, Width = 90, DialogResult = Forms.DialogResult.OK };
+        var cancel = new Forms.Button { Text = "Отмена", Left = 358, Top = 205, Width = 90, DialogResult = Forms.DialogResult.Cancel };
+        form.Controls.AddRange(new Forms.Control[] { info, box, ok, cancel });
+        form.AcceptButton = ok;
+        form.CancelButton = cancel;
+        return form.ShowDialog() == Forms.DialogResult.OK ? box.Text : null;
     }
 
     // Пользователь щёлкнул флажок в трее: запоминаем выбор и применяем
@@ -2220,4 +2303,4 @@ public partial class MainWindow : Window
         _audio.Dispose();
         // Приложение завершится само: окно было последним
     }
-}
+}

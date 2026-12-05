@@ -409,6 +409,7 @@ public partial class MainWindow : Window
         // Внутренняя ширина мини-батареи = 17 пикселей (22 минус рамка и отступы)
         CompactBatteryFill.Width = Math.Max(1.5, 17 * info.Percent / 100.0);
         CompactBatteryFill.Background = GetBatteryBrush(info);
+        CompactBolt.Visibility = info.IsCharging ? Visibility.Visible : Visibility.Collapsed;
 
         // Зарядку подключили или отключили — показываем всплывашку
         // (при первом чтении после запуска только запоминаем состояние)
@@ -1741,6 +1742,7 @@ public partial class MainWindow : Window
             new DoubleAnimation(fillWidth, TimeSpan.FromMilliseconds(300)));
 
         BatteryFill.Background = GetBatteryBrush(info);
+        BatteryBolt.Visibility = info.IsCharging ? Visibility.Visible : Visibility.Collapsed;
     }
 
     // ---------- Всплывашки (громкость, яркость, Wi-Fi) ----------

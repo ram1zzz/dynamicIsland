@@ -63,11 +63,21 @@
                                    FontSize="12" VerticalAlignment="Center" Margin="0,0,5,0"/>
 
                         <!-- Мини-батарея: рамка + заполнение + «носик» -->
-                        <Border Width="22" Height="11" CornerRadius="3.5" BorderBrush="#BBFFFFFF"
-                                BorderThickness="1" Padding="1.5" VerticalAlignment="Center">
-                            <Border x:Name="CompactBatteryFill" Width="0" CornerRadius="1.5"
-                                    HorizontalAlignment="Left" Background="White"/>
-                        </Border>
+                        <Grid VerticalAlignment="Center">
+                            <Border Width="22" Height="11" CornerRadius="3.5" BorderBrush="#BBFFFFFF"
+                                    BorderThickness="1" Padding="1.5">
+                                <Border x:Name="CompactBatteryFill" Width="0" CornerRadius="1.5"
+                                        HorizontalAlignment="Left" Background="White"/>
+                            </Border>
+                            <!-- Молния: видна при зарядке -->
+                            <TextBlock x:Name="CompactBolt" Text="&#xE945;" FontFamily="Segoe MDL2 Assets"
+                                       FontSize="9" Foreground="White" Visibility="Collapsed"
+                                       HorizontalAlignment="Center" VerticalAlignment="Center">
+                                <TextBlock.Effect>
+                                    <DropShadowEffect Color="Black" BlurRadius="3" ShadowDepth="0" Opacity="0.9"/>
+                                </TextBlock.Effect>
+                            </TextBlock>
+                        </Grid>
                         <Border Width="1.5" Height="4" CornerRadius="0,1,1,0" Background="#BBFFFFFF"
                                 Margin="1,0,0,0" VerticalAlignment="Center"/>
                     </StackPanel>
@@ -373,11 +383,20 @@
 
                             <!-- Рисунок батареи: рамка + заполнение + «носик» -->
                             <StackPanel Orientation="Horizontal">
-                                <Border Width="52" Height="26" CornerRadius="7"
-                                        BorderBrush="White" BorderThickness="2" Padding="2">
-                                    <Border x:Name="BatteryFill" Width="0" CornerRadius="4"
-                                            HorizontalAlignment="Left" Background="White"/>
-                                </Border>
+                                <Grid>
+                                    <Border Width="52" Height="26" CornerRadius="7"
+                                            BorderBrush="White" BorderThickness="2" Padding="2">
+                                        <Border x:Name="BatteryFill" Width="0" CornerRadius="4"
+                                                HorizontalAlignment="Left" Background="White"/>
+                                    </Border>
+                                    <TextBlock x:Name="BatteryBolt" Text="&#xE945;" FontFamily="Segoe MDL2 Assets"
+                                               FontSize="16" Foreground="White" Visibility="Collapsed"
+                                               HorizontalAlignment="Center" VerticalAlignment="Center">
+                                        <TextBlock.Effect>
+                                            <DropShadowEffect Color="Black" BlurRadius="4" ShadowDepth="0" Opacity="0.9"/>
+                                        </TextBlock.Effect>
+                                    </TextBlock>
+                                </Grid>
                                 <Border Width="3" Height="10" CornerRadius="0,2,2,0"
                                         Background="White" Margin="1,0,0,0"/>
                             </StackPanel>
